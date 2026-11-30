@@ -1,0 +1,138 @@
+// app.h — TUI application state machine.
+#pragma once
+
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "game.h"
+#include "net.h"
+#include "tui.h"
+
+struct Config {
+  std::string nick;
+  std::string host = "127.0.0.1";
+  int port = 7070;
+  int lastMode = bot::HARD;
+  int lastSize = 3;
+  int win = 0, lose = 0, draw = 0;
+};
+
+bool loadConfig(Config& cfg);
+bool saveConfig(const Config& cfg);
+
+enum class ScreenId { MainMenu, Setup, SingleGame, Online, Help, Settings };
+
+struct SingleState {
+  Board board{3};
+  bot::Level level = bot::HARD;
+  int human = 1;
+  int turn = 1;
+  bool over = false;
+  int winner = 0;
+  std::vector<std::pair<int, int>> line;
+  int curR = 0, curC = 0;
+  int lastR = -1, lastC = -1;
+  int win = 0, lose = 0, draw = 0;
+
+  struct Hist {
+    int r, c, mark;
+  };
+  std::vector<Hist> history;
+
+  bool botThinking = false;
+  long long botAt = 0;
+};
+
+struct OnlineState {
+  net::Client net;
+  enum Phase { Idle, Connecting, Searching, Playing, MatchOver, Failed } phase = Idle;
+
+  std::string oppNick;
+  int myMark = 1;
+  int totalRounds = 3;
+  int roundIdx = 0;
+  int size = 3;
+  int winLen = 3;
+  int starter = 1;
+  int turn = 1;
+
+  Board board{3};
+  int curR = 0, curC = 0;
+  int lastR = -1, lastC = -1;
+
+  int youScore = 0, oppScore = 0;
+  std::vector<std::pair<int, int>> line;
+
+  std::string roundResult;  // "WIN" / "LOSE" / "DRAW"
+  bool roundOver = false;
+  std::string status;
+  std::string err;
+  int matchResult = 0;  // 1 win, -1 lose, 0 draw
+
+  long long searchStart = 0;
+  long long lastPing = 0;
+  long long roundOverAt = 0;
+};
+
+class App {
+ public:
+  int run();
+
+ private:
+  // loop
+  void tick();
+  void draw();
+  void handleKey(int key);
+
+  // screens
+  void drawMainMenu();
+  void drawSetup();
+  void drawSingle();
+  void drawOnline();
+  void drawHelp();
+  void drawSettings();
+  void drawTooSmall();
+
+  void keyMainMenu(int key);
+  void keySetup(int key);
+  void keySingle(int key);
+  void keyOnline(int key);
+  void keyHelp(int key);
+  void keySettings(int key);
+
+  // helper
+  int centerX(int w) const { return (scr_.cols() - w) / 2; }
+  void layoutBoard(int n, int reserveTop, int reserveBottom, int& ox, int& oy) const;
+  void startSingle();
+  void restartSingleRound();
+  void singlePlace(int r, int c);
+  void doBotMove();
+  void syncSingleFromHistory();
+
+  void onlineBeginConnect();
+  void onlineTick();
+  void handleServerLine(const std::string& line);
+  void onlineLeave(bool forfeit);
+  void onlineSendMove(int r, int c);
+  bool myTurnOnline() const;
+  void applyWinStats(int result);
+
+  tui::Screen scr_;
+  Config cfg_;
+  ScreenId screen_ = ScreenId::MainMenu;
+  bool quit_ = false;
+  long long frames_ = 0;
+
+  int menuSel_ = 0;
+  int setupRow_ = 0;
+
+  int settingSel_ = 0;
+  int editField_ = -1;
+  std::string editBuf_;
+
+  int helpScroll_ = 0;
+
+  SingleState single_;
+  OnlineState online_;
+};

@@ -1,0 +1,119 @@
+// server.h — authoritative TicTacToe server (TCP, 1 thread per connection).
+#pragma once
+
+#include <atomic>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "game.h"
+
+class Server;
+
+// Online match configuration.
+constexpr int kRounds = 3;
+constexpr int kRoundSizes[kRounds] = {3, 4, 5};
+constexpr int kPtsWin = 3;
+constexpr int kPtsDraw = 1;
+constexpr int kPtsLose = 0;
+
+// ---------------------------------------------------------------------------
+class Session : public std::enable_shared_from_this<Session> {
+ public:
+  Session(int fd, Server* server);
+  ~Session();
+
+  void start();
+
+  void send(const std::string& line);
+  void closeSession();
+
+  const std::string& nick() const { return nick_; }
+  void setNick(const std::string& n) { nick_ = n; }
+  bool alive() const { return alive_; }
+  void setInQueue(bool v) { inQueue_ = v; }
+  bool inQueue() const { return inQueue_; }
+
+  void setRoom(std::shared_ptr<class Room> r) { room_ = r; }
+  std::shared_ptr<class Room> room() { return room_.lock(); }
+  void clearRoom() { room_.reset(); }
+
+  long id() const { return id_; }
+
+ private:
+  void run();
+  void handleLine(const std::string& line);
+
+  int fd_;
+  Server* server_;
+  long id_;
+  std::string nick_ = "Player";
+  std::atomic<bool> alive_{true};
+  std::atomic<bool> inQueue_{false};
+  std::mutex writeMtx_;
+  std::mutex roomMtx_;
+  std::weak_ptr<class Room> room_;
+  std::string inbuf_;
+};
+
+// ---------------------------------------------------------------------------
+class Room : public std::enable_shared_from_this<Room> {
+ public:
+  Room(std::shared_ptr<Session> a, std::shared_ptr<Session> b, bool verbose);
+
+  void start();
+  bool ended() const { return ended_.load(); }
+  void handleMove(Session* who, int r, int c);
+  void handleLeave(Session* who, const char* reason);
+
+ private:
+  void beginRound(int index);
+  void broadcast(const std::string& line);
+  void sendTo(const std::shared_ptr<Session>& s, const std::string& line);
+  // skip: session that does not need to receive MATCH_END (e.g., player who QUIT).
+  void finishMatch(const char* reasonFor, int matchResultForA, Session* skip = nullptr);
+  void scheduleNextRound();
+
+  std::mutex mtx_;
+  std::shared_ptr<Session> a_, b_;
+  bool verbose_;
+  std::atomic<bool> ended_{false};
+  int roundIdx_ = 0;
+  int turn_ = 1;      // mark whose turn it is
+  int starter_ = 1;   // mark starting this round
+  Board board_;
+  int scoreA_ = 0;
+  int scoreB_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+class Server {
+ public:
+  Server(int port, std::string bindAddr, bool verbose);
+  ~Server();
+
+  int run();
+  bool verbose() const { return verbose_; }
+  void log(const std::string& msg);
+
+  // matchmaking
+  void enqueue(const std::shared_ptr<Session>& s);
+  void dequeue(Session* s);
+  void removeSession(Session* s);
+
+ private:
+  void startMatch(const std::shared_ptr<Session>& a, const std::shared_ptr<Session>& b);
+  void reapRoomsLocked();
+
+  int port_;
+  std::string bindAddr_;
+  bool verbose_;
+  int listenFd_ = -1;
+
+  std::mutex mtx_;
+  std::deque<std::weak_ptr<Session>> queue_;
+  std::vector<std::weak_ptr<Session>> peers_;
+  std::vector<std::shared_ptr<class Room>> rooms_;  // owns active matches
+};

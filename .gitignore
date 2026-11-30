@@ -1,0 +1,41 @@
+# Build artifacts
+build/
+bin/
+
+# Compiled object & dependency files
+*.o
+*.d
+*.obj
+*.out
+*.exe
+*.a
+*.so
+*.dylib
+*.gch
+*.pch
+
+# Debug, test & log files
+*.log
+*.tmp
+*.bak
+.dbg*
+.test-out.txt
+core
+core.*
+vgcore.*
+
+# AI / CLI tooling
+.deepseek_cli/
+
+# Editors & IDEs
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db
