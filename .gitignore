@@ -20,8 +20,8 @@ bin/
 *.bak
 .dbg*
 .test-out.txt
-core
-core.*
+/core
+core.[0-9]*
 vgcore.*
 
 # AI / CLI tooling
