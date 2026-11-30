@@ -1067,7 +1067,8 @@ void App::drawOnlineChat(int x, int y, int w, int h) {
     }
     scr_.put(x + 2, inY, "> " + shown + "\u2588", tui::Style(theme::GOLD, theme::BG_SEL).B());
   } else {
-    scr_.put(x + 2, inY, "[T] type a message...", tui::Style(theme::MUTED, theme::BG_PANEL));
+    const std::string hint = (innerW >= 22) ? "[T] type a message..." : "[T] chat...";
+    scr_.put(x + 2, inY, hint, tui::Style(theme::MUTED, theme::BG_PANEL));
   }
 }
 
@@ -1118,17 +1119,26 @@ void App::drawOnline() {
   // Playing / MatchOver
   const int n = online_.board.size();
   const int bw = ui::boardWidth(n);
-  const bool sideChat = (scr_.cols() >= bw + 34);
-  const int chatW = sideChat ? std::min(34, std::max(26, scr_.cols() - bw - 14)) : 0;
+  const int bh = ui::boardHeight(n);
+  const bool sideChat = (scr_.cols() >= 76 && scr_.cols() >= bw + 44);
+  const int chatW = sideChat ? std::min(34, std::max(26, scr_.cols() - bw - 20)) : 0;
   const int leftW = sideChat ? (scr_.cols() - chatW - 3) : scr_.cols();
 
+  // Stacked vertical chat panel for portrait / Android views
+  const bool stackedChat = (!sideChat && scr_.rows() >= bh + 15);
+
   int ox = 0, oy = 0;
-  layoutBoard(n, 5, sideChat ? 3 : 4, ox, oy);
-  if (sideChat) {
-    ox = std::max(4, (leftW - bw) / 2);
+  if (stackedChat) {
+    ox = std::max(4, (scr_.cols() - bw) / 2);
+    oy = 4;
+  } else {
+    layoutBoard(n, 5, sideChat ? 3 : 4, ox, oy);
+    if (sideChat) {
+      ox = std::max(4, (leftW - bw) / 2);
+    }
   }
 
-  const int sy = oy - 3;
+  const int sy = std::max(2, oy - 2 - (stackedChat ? 0 : 1));
   const int youMark = online_.myMark;
   const int oppMark = youMark == 1 ? 2 : 1;
   const std::string L = " " + ui::markGlyph(youMark) + "  You ";
@@ -1141,7 +1151,8 @@ void App::drawOnline() {
   auto pillStyle = [&](bool active, int mark) {
     return tui::Style(active ? theme::TEXT : theme::MUTED, active ? ui::markBg(mark) : theme::BG).B();
   };
-  const int stripW = std::max(bw, tui::textWidth(L) + tui::textWidth(R) + 11);
+  const int maxStripW = std::max(bw, leftW - 2);
+  const int stripW = std::min(maxStripW, std::max(bw, tui::textWidth(L) + tui::textWidth(R) + 11));
   const int stripX = std::max(1, ox + (bw - stripW) / 2);
   scr_.put(stripX, sy, L, pillStyle(lActive, youMark));
   scr_.put(stripX + stripW - tui::textWidth(R), sy, R, pillStyle(rActive, oppMark));
@@ -1158,7 +1169,7 @@ void App::drawOnline() {
   v.cursor = myTurnOnline() && !online_.chatActive;
   ui::board(scr_, online_.board, ox, oy, v);
 
-  const int statY = oy + ui::boardHeight(n) + 1;
+  const int statY = oy + bh + 1;
   std::string status;
   int sfg = theme::TEXT_SOFT;
   if (online_.phase == OnlineState::MatchOver) {
@@ -1183,20 +1194,35 @@ void App::drawOnline() {
     sfg = theme::ACCENT2;
   }
   scr_.textCentered(0, statY, leftW, status, tui::Style(sfg, theme::BG).B());
-  if (!online_.status.empty())
+  if (!stackedChat && !online_.status.empty())
     scr_.textCentered(0, statY + 1, leftW, online_.status,
                       tui::Style(theme::MUTED, theme::BG));
 
-  // In-game chat panel
+  // In-game chat panel (side-by-side on wide screens, stacked below board on portrait/Android)
   if (sideChat) {
     const int chatX = scr_.cols() - chatW - 2;
     const int chatY = 2;
     const int chatH = std::max(8, scr_.rows() - 4);
     drawOnlineChat(chatX, chatY, chatW, chatH);
+  } else if (stackedChat) {
+    const int stackW = std::max(36, std::min(scr_.cols() - 4, 62));
+    const int stackX = centerX(stackW);
+    const int stackY = statY + 2;
+    const int stackH = (scr_.rows() - 1) - stackY;
+    if (stackH >= 6) {
+      drawOnlineChat(stackX, stackY, stackW, stackH);
+    }
   } else if (online_.chatActive) {
     const int barY = scr_.rows() - 2;
     scr_.fill(0, barY, scr_.cols(), 1, tui::Style(theme::TEXT, theme::BG_SEL));
-    scr_.put(2, barY, "Chat> " + online_.chatInput + "\u2588",
+    std::string shown = online_.chatInput;
+    const int maxText = std::max(1, scr_.cols() - 10);
+    if (static_cast<int>(shown.size()) > maxText) {
+      size_t cut = shown.size() - static_cast<size_t>(maxText);
+      while (cut < shown.size() && (static_cast<unsigned char>(shown[cut]) & 0xC0) == 0x80) ++cut;
+      shown = shown.substr(cut);
+    }
+    scr_.put(2, barY, "Chat> " + shown + "\u2588",
              tui::Style(theme::GOLD, theme::BG_SEL).B());
   } else if (!online_.chat.empty()) {
     const int barY = scr_.rows() - 2;
