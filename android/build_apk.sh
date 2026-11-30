@@ -181,7 +181,7 @@ mkdir -p "$GEN_DIR" "$CLS_DIR" "$DEX_DIR"
 JAVA_SRCS=()
 while IFS= read -r jf; do JAVA_SRCS+=("$jf"); done < <(find "$ROOT/android/java" "$GEN_DIR" -name '*.java')
 
-javac --release 11 -classpath "$ANDROID_JAR" -d "$CLS_DIR" "${JAVA_SRCS[@]}"
+javac -source 8 -target 8 -classpath "$ANDROID_JAR" -Xlint:-options -d "$CLS_DIR" "${JAVA_SRCS[@]}"
 
 CLASS_FILES=()
 while IFS= read -r cf; do CLASS_FILES+=("$cf"); done < <(find "$CLS_DIR" -name '*.class')

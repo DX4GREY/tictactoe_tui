@@ -377,7 +377,7 @@ bool encryptWithKey(const std::array<uint8_t, kKeyLen>& key,
   std::vector<uint8_t> aadBuf;
   aadBuf.reserve(VICHAOS_FORMAT_MAGIC_LEN + 1 + VICHAOS_IV_SIZE + aad.size());
   aadBuf.insert(aadBuf.end(), VICHAOS_FORMAT_MAGIC,
-                VICHAOS_FORMAT_MAGIC + VICHAOS_FORMAT_MAGIC_LEN);
+                &VICHAOS_FORMAT_MAGIC[VICHAOS_FORMAT_MAGIC_LEN]);
   aadBuf.push_back(VICHAOS_PAYLOAD_VERSION);
   aadBuf.insert(aadBuf.end(), iv, iv + VICHAOS_IV_SIZE);
   aadBuf.insert(aadBuf.end(), aad.begin(), aad.end());
@@ -414,7 +414,7 @@ bool decryptWithKey(const std::array<uint8_t, kKeyLen>& key,
   std::vector<uint8_t> aadBuf;
   aadBuf.reserve(VICHAOS_FORMAT_MAGIC_LEN + 1 + VICHAOS_IV_SIZE + aad.size());
   aadBuf.insert(aadBuf.end(), VICHAOS_FORMAT_MAGIC,
-                VICHAOS_FORMAT_MAGIC + VICHAOS_FORMAT_MAGIC_LEN);
+                &VICHAOS_FORMAT_MAGIC[VICHAOS_FORMAT_MAGIC_LEN]);
   aadBuf.push_back(VICHAOS_PAYLOAD_VERSION);
   aadBuf.insert(aadBuf.end(), iv, iv + VICHAOS_IV_SIZE);
   aadBuf.insert(aadBuf.end(), aad.begin(), aad.end());
