@@ -55,11 +55,15 @@ public final class TerminalView extends View {
     }
 
     private void configureFont(float textSizePx) {
-        textPaint.setTypeface(tfNormal);
         textPaint.setTextSize(textSizePx);
-        cellW = Math.max(6f, textPaint.measureText("M"));
+        textPaint.setTypeface(tfNormal);
+        float wNorm = textPaint.measureText("M");
+        textPaint.setTypeface(tfBold);
+        float wBold = textPaint.measureText("M");
+        textPaint.setTypeface(tfNormal);
+        cellW = Math.max(4f, (float) Math.ceil(Math.max(wNorm, wBold)));
         Paint.FontMetrics fm = textPaint.getFontMetrics();
-        cellH = Math.max(10f, (float) Math.ceil(fm.descent - fm.ascent + fm.leading));
+        cellH = Math.max(8f, (float) Math.ceil(fm.descent - fm.ascent + fm.leading));
         baselineOff = -fm.ascent;
     }
 
@@ -68,31 +72,35 @@ public final class TerminalView extends View {
         super.onSizeChanged(w, h, oldw, oldh);
         if (w <= 0 || h <= 0) return;
 
-        // Auto-fit font so the terminal always has at least 54 columns & 20 rows
-        // (well above TicTacToe TUI's 46x16 minimum) while staying crisp & readable.
-        float targetCols = (w > h) ? 80f : 56f;
-        float probeSize = 32f;
-        textPaint.setTypeface(tfNormal);
-        textPaint.setTextSize(probeSize);
-        float probeW = textPaint.measureText("M");
-        float padPx = 8f * getResources().getDisplayMetrics().density;
-        float availW = Math.max(100f, w - padPx * 2f);
-        float availH = Math.max(100f, h - padPx * 2f);
+        // Fit every TUI screen cleanly (Main Menu H=20, Help W=76, Online + Chat, 8x8 board)
+        // with zero horizontal or vertical overflow, independent of system font scaling.
+        final int minCols = (w > h) ? 80 : 64;
+        final int minRows = 24;
 
-        float idealSize = probeSize * ((availW / targetCols) / probeW);
-        float maxSize = 20f * getResources().getDisplayMetrics().scaledDensity;
-        float minSize = 9f * getResources().getDisplayMetrics().scaledDensity;
+        float padPx = 4f * getResources().getDisplayMetrics().density;
+        float availW = Math.max(64f, w - padPx * 2f);
+        float availH = Math.max(64f, h - padPx * 2f);
+
+        // Probe metrics at 32px to estimate ideal font size for both width and height
+        configureFont(32f);
+        float sizeByW = 32f * (availW / (minCols * cellW));
+        float sizeByH = 32f * (availH / (minRows * cellH));
+        float idealSize = Math.min(sizeByW, sizeByH);
+
+        float maxSize = 24f * getResources().getDisplayMetrics().density;
+        float minSize = 6f;
         idealSize = Math.max(minSize, Math.min(maxSize, idealSize));
         configureFont(idealSize);
 
-        // Shrink slightly if rows < 20 (e.g., when soft keyboard is open)
-        while ((int) (availH / cellH) < 18 && idealSize > minSize) {
-            idealSize -= 1f;
+        // Fine-tune downward in 0.5px steps so minCols x minRows is guaranteed to fit inside availW x availH
+        while (((int) (availW / cellW) < minCols || (int) (availH / cellH) < minRows) && idealSize > minSize) {
+            idealSize = Math.max(minSize, idealSize - 0.5f);
             configureFont(idealSize);
         }
 
-        int cols = Math.max(46, (int) (availW / cellW));
-        int rows = Math.max(16, (int) (availH / cellH));
+        // Never exceed actual available pixels -> zero overflow/clipping
+        int cols = Math.max(1, (int) (availW / cellW));
+        int rows = Math.max(1, (int) (availH / cellH));
         offsetX = Math.max(0f, (w - cols * cellW) / 2f);
         offsetY = Math.max(0f, (h - rows * cellH) / 2f);
 
@@ -163,32 +171,13 @@ public final class TerminalView extends View {
 
     @Override
     public boolean onCheckIsTextEditor() {
-        return true;
+        // Built-in on-screen keyboard handles all touch typing without system IME interference.
+        return false;
     }
 
     @Override
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE;
-        return new BaseInputConnection(this, false) {
-            @Override
-            public boolean commitText(CharSequence text, int newCursorPosition) {
-                if (text != null && text.length() > 0 && listener != null) {
-                    listener.onTerminalInput(text.toString().getBytes(StandardCharsets.UTF_8));
-                }
-                return true;
-            }
-
-            @Override
-            public boolean deleteSurroundingText(int beforeLength, int afterLength) {
-                if (beforeLength > 0 && listener != null) {
-                    for (int i = 0; i < beforeLength; i++) {
-                        listener.onTerminalInput(new byte[]{0x7F});
-                    }
-                }
-                return true;
-            }
-        };
+        return null;
     }
 
     @Override
