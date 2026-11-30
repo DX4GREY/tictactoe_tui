@@ -27,7 +27,7 @@ int winLengthFor(int size) {
 // Board
 // ---------------------------------------------------------------------------
 void Board::reset(int n) {
-  size_ = std::max(3, std::min(8, n));
+  size_ = std::max(3, std::min(9, n));
   winLen_ = winLengthFor(size_);
   cells_.assign(static_cast<size_t>(size_) * static_cast<size_t>(size_), 0);
 }

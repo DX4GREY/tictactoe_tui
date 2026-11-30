@@ -408,6 +408,96 @@ int main(int argc, char** argv) {
           "P2 notified when P1 leaves public chat");
   }
 
+  // -------------------------------------------------------------------------
+  // Suite 5: Multi-Game Online Modes (Connect4, Gomoku, Othello, Battleship, 2048)
+  // -------------------------------------------------------------------------
+  std::printf("== Suite 5: Multi-Game Online Modes (encrypted) ==\n");
+  {
+    auto pairGame = [&](const std::string& game, TestConn& X, TestConn& Y) {
+      std::string r;
+      if (!X.connect(port) || !X.handshake() || !Y.connect(port) || !Y.handshake()) return false;
+      X.sendEnc("HELLO p1");
+      if (!X.recvEnc(r) || !startsWith(r, "HELLO_OK ")) return false;
+      Y.sendEnc("HELLO p2");
+      if (!Y.recvEnc(r) || !startsWith(r, "HELLO_OK ")) return false;
+      X.sendEnc("FIND " + game);
+      ::usleep(120000);
+      Y.sendEnc("FIND " + game);
+      std::string m1, m2;
+      return X.recvEnc(m1) && startsWith(m1, "MATCH_FOUND p2 ") &&
+             Y.recvEnc(m2) && startsWith(m2, "MATCH_FOUND p1 ");
+    };
+
+    // Connect Four
+    {
+      TestConn X, Y;
+      std::string r1, r2;
+      check(pairGame("connect4", X, Y), "Connect4 matchmaking");
+      check(X.recvEnc(r1) && startsWith(r1, "C4_BEGIN 1 3 6 7 1") &&
+                Y.recvEnc(r2) && startsWith(r2, "C4_BEGIN 1 3 6 7 2"),
+            "Connect4 C4_BEGIN received");
+      X.sendEnc("MOVE 0 3");
+      check(X.recvEnc(r1) && r1 == "MOVE 5 3 1" && Y.recvEnc(r2) && r2 == "MOVE 5 3 1",
+            "Connect4 drop to row 5 col 3 broadcast");
+    }
+
+    // Gomoku 9x9
+    {
+      TestConn X, Y;
+      std::string r1, r2;
+      check(pairGame("gomoku", X, Y), "Gomoku matchmaking");
+      check(X.recvEnc(r1) && startsWith(r1, "ROUND_BEGIN 1 1 9 5 1") &&
+                Y.recvEnc(r2) && startsWith(r2, "ROUND_BEGIN 1 1 9 5 2"),
+            "Gomoku 9x9 (win 5) ROUND_BEGIN received");
+    }
+
+    // Othello 8x8
+    {
+      TestConn X, Y;
+      std::string r1, r2;
+      check(pairGame("othello", X, Y), "Othello matchmaking");
+      check(X.recvEnc(r1) && r1 == "OTH_BEGIN 1 1" && Y.recvEnc(r2) && r2 == "OTH_BEGIN 2 1",
+            "Othello OTH_BEGIN received");
+      check(X.recvEnc(r1) && startsWith(r1, "OTH_STATE ") &&
+                Y.recvEnc(r2) && startsWith(r2, "OTH_STATE "),
+            "Othello initial state broadcast");
+      // Legal opening move for mark 1: (2, 3) flips (3, 3)
+      X.sendEnc("MOVE 2 3");
+      check(X.recvEnc(r1) && startsWith(r1, "OTH_STATE ") && r1.find(" 4 1 2") != std::string::npos,
+            "Othello legal flip updates score to 4-1 and passes turn");
+    }
+
+    // Battleship 8x8
+    {
+      TestConn X, Y;
+      std::string r1, r2;
+      check(pairGame("battleship", X, Y), "Battleship matchmaking");
+      check(X.recvEnc(r1) && startsWith(r1, "BS_BEGIN 1 1 ") && r1.size() == 13 + 64 &&
+                Y.recvEnc(r2) && startsWith(r2, "BS_BEGIN 2 1 ") && r2.size() == 13 + 64,
+            "Battleship BS_BEGIN delivers private 64-cell ship layouts");
+      X.sendEnc("MOVE 0 0");
+      check(X.recvEnc(r1) && startsWith(r1, "BS_SHOT 1 0 0 ") &&
+                Y.recvEnc(r2) && startsWith(r2, "BS_SHOT 1 0 0 "),
+            "Battleship shot resolved and broadcast");
+    }
+
+    // 2048 Duel
+    {
+      TestConn X, Y;
+      std::string r1, r2;
+      check(pairGame("2048", X, Y), "2048 Duel matchmaking");
+      check(X.recvEnc(r1) && r1 == "DUEL_BEGIN 90" && Y.recvEnc(r2) && r2 == "DUEL_BEGIN 90",
+            "2048 Duel DUEL_BEGIN 90 received");
+      X.sendEnc("SCORE 512 1");
+      check(Y.recvEnc(r2) && r2 == "OPP_SCORE 512", "Y receives X live score 512");
+      Y.sendEnc("SCORE 256 1");
+      check(X.recvEnc(r1) && r1 == "OPP_SCORE 256", "X receives Y live score 256");
+      check(X.recvEnc(r1) && r1 == "MATCH_END WIN 512 256" &&
+                Y.recvEnc(r2) && r2 == "MATCH_END LOSE 256 512",
+            "2048 Duel ends cleanly with winner 512 vs 256");
+    }
+  }
+
   if (srvPid > 0) {
     ::kill(srvPid, SIGTERM);
     ::waitpid(srvPid, nullptr, 0);

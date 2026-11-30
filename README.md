@@ -25,12 +25,20 @@ A lightweight Tic-Tac-Toe game for the terminal written in C++17. It includes a 
   - Configurable board dimensions from `3x3` up to `8x8`.
   - Four AI difficulty levels ranging from casual random play to alpha-beta negamax search.
   - Move undo (`U`), quick round restart (`R`), and persistent win/draw/loss statistics.
-- **Online Multiplayer Mode**:
-  - Built-in authoritative TCP server (`tictactoe-server`) with FIFO matchmaking queue.
+- **More Games (Built-in Arcade & Puzzles)**:
+  - **Connect Four**: 7x6 strategy drop game against a heuristic bot.
+  - **2048**: 4x4 sliding tile puzzle with distinct 256-color tiles and best-score tracking.
+  - **Snake**: Real-time arcade snake with progressive speed and pause support.
+  - **Minesweeper**: 9x9 minefield (10 mines) with safe first click, flood-fill reveal, and flagging (`F` or `U`).
+- **Online Multiplayer Modes (6 Games, 1v1 Authoritative Server)**:
+  - **TicTacToe**: 3-round match across escalating board sizes (`3x3`, `4x4`, `5x5`) with alternating starters.
+  - **Connect Four**: 3-round `7x6` strategy drop duel.
+  - **Gomoku 9x9**: First to 5-in-a-row on a `9x9` board.
+  - **Othello / Reversi**: Classic `8x8` disc-flipping match with automatic legal-move validation and auto-pass.
+  - **Battleship 8x8**: Cheat-proof naval radar duel (private server-side ship layouts, 14 ship cells).
+  - **2048 Duel**: 90-second real-time score race.
   - Connects to the built-in Public Server by default (address stored obfuscated in binary; can be overridden to any custom server in Settings).
-  - 3-round match format across escalating board sizes (`3x3`, `4x4`, `5x5`) with alternating first-move turns.
-  - Real-time in-game chat panel (`T` or `/`) during online matches.
-  - Server-side move validation, automatic round transitions, keep-alive pings, and disconnect/forfeit handling.
+  - Real-time E2E in-game chat (`T` or `/`) across all online modes, plus keep-alive pings and disconnect/forfeit handling.
 - **Persistent Configuration**: Saves nickname, server host/port, last board settings, and lifetime statistics to `~/.config/tictactoe_tui/config.txt`.
 
 ## Requirements

@@ -10,6 +10,7 @@
 
 #include "crypto.h"
 #include "game.h"
+#include "minigames.h"
 #include "net.h"
 #include "tui.h"
 
@@ -25,7 +26,18 @@ struct Config {
 bool loadConfig(Config& cfg);
 bool saveConfig(const Config& cfg);
 
-enum class ScreenId { MainMenu, Setup, SingleGame, Online, PublicChat, Help, Settings };
+enum class ScreenId {
+  MainMenu,
+  Setup,
+  SingleGame,
+  OnlineMenu,
+  Online,
+  PublicChat,
+  MoreGames,
+  MiniGame,
+  Help,
+  Settings
+};
 
 struct SingleState {
   Board board{3};
@@ -52,6 +64,7 @@ struct OnlineState {
   net::Client net;
   enum Phase { Idle, Connecting, Searching, Playing, MatchOver, Failed } phase = Idle;
 
+  std::string game = "tictactoe";  // tictactoe | connect4 | gomoku | othello | battleship | 2048
   std::string oppNick;
   int myMark = 1;
   int totalRounds = 3;
@@ -62,6 +75,14 @@ struct OnlineState {
   int turn = 1;
 
   Board board{3};
+  int c4[6][7]{};
+  int oth[8][8]{};
+  int bsOwn[8][8]{};     // 0=water, 1=ship, 2=hit, 3=miss
+  int bsEnemy[8][8]{};   // 0=unknown, 1=miss, 2=hit
+  mini::Game2048 duel2048;
+  long long duelStartMs = 0;
+  int duelDurationSec = 90;
+
   int curR = 0, curC = 0;
   int lastR = -1, lastC = -1;
 
@@ -136,8 +157,11 @@ class App {
   void drawMainMenu();
   void drawSetup();
   void drawSingle();
+  void drawOnlineMenu();
   void drawOnline();
   void drawPublicChat();
+  void drawMoreGames();
+  void drawMiniGame();
   void drawHelp();
   void drawSettings();
   void drawTooSmall();
@@ -145,8 +169,11 @@ class App {
   void keyMainMenu(int key);
   void keySetup(int key);
   void keySingle(int key);
+  void keyOnlineMenu(int key);
   void keyOnline(int key);
   void keyPublicChat(int key);
+  void keyMoreGames(int key);
+  void keyMiniGame(int key);
   void keyHelp(int key);
   void keySettings(int key);
 
@@ -182,6 +209,7 @@ class App {
   long long frames_ = 0;
 
   int menuSel_ = 0;
+  int onlineMenuSel_ = 0;
   int setupRow_ = 0;
 
   int settingSel_ = 0;
@@ -193,4 +221,11 @@ class App {
   SingleState single_;
   OnlineState online_;
   PublicChatState pubChat_;
+
+  int moreSel_ = 0;
+  mini::GameId activeMini_ = mini::GameId::Connect4;
+  mini::Connect4Game c4_;
+  mini::Game2048 g2048_;
+  mini::SnakeGame snake_;
+  mini::MinesweeperGame mines_;
 };

@@ -207,6 +207,9 @@ void App::tick() {
     onlineTick();
   } else if (screen_ == ScreenId::PublicChat) {
     pubChatTick();
+  } else if (screen_ == ScreenId::MiniGame) {
+    if (activeMini_ == mini::GameId::Connect4) c4_.tick(nowMs());
+    else if (activeMini_ == mini::GameId::Snake) snake_.tick(nowMs());
   }
 }
 
@@ -221,8 +224,11 @@ void App::draw() {
     case ScreenId::MainMenu: drawMainMenu(); break;
     case ScreenId::Setup: drawSetup(); break;
     case ScreenId::SingleGame: drawSingle(); break;
+    case ScreenId::OnlineMenu: drawOnlineMenu(); break;
     case ScreenId::Online: drawOnline(); break;
     case ScreenId::PublicChat: drawPublicChat(); break;
+    case ScreenId::MoreGames: drawMoreGames(); break;
+    case ScreenId::MiniGame: drawMiniGame(); break;
     case ScreenId::Help: drawHelp(); break;
     case ScreenId::Settings: drawSettings(); break;
   }
@@ -249,8 +255,11 @@ void App::handleKey(int key) {
     case ScreenId::MainMenu: keyMainMenu(key); break;
     case ScreenId::Setup: keySetup(key); break;
     case ScreenId::SingleGame: keySingle(key); break;
+    case ScreenId::OnlineMenu: keyOnlineMenu(key); break;
     case ScreenId::Online: keyOnline(key); break;
     case ScreenId::PublicChat: keyPublicChat(key); break;
+    case ScreenId::MoreGames: keyMoreGames(key); break;
+    case ScreenId::MiniGame: keyMiniGame(key); break;
     case ScreenId::Help: keyHelp(key); break;
     case ScreenId::Settings: keySettings(key); break;
   }
@@ -268,6 +277,7 @@ const MenuItem kMenu[] = {
     {"Play vs Bot", "Single player \u00b7 4 difficulty levels \u00b7 custom board size"},
     {"Play Online", "Find an opponent on server \u00b7 3 rounds, varying sizes"},
     {"Public Chat", "End-to-end encrypted lobby chat \u00b7 zero server storage"},
+    {"More Games", "Connect Four, 2048, Snake, Minesweeper"},
     {"How to Play", "Game rules and controls"},
     {"Settings", "Nickname, server address, statistics"},
     {"Quit", "Exit the game"},
@@ -280,8 +290,9 @@ void App::drawMainMenu() {
                             "  Loss " + std::to_string(cfg_.lose);
   ui::titleBar(scr_, "TICTACTOE TUI", cfg_.nick + "  \u00b7  " + stats);
 
+  const int step = (scr_.rows() >= 25) ? 2 : 1;
   const int W = std::max(44, std::min(scr_.cols() - 6, 62));
-  const int H = 20;
+  const int H = 9 + kMenuItemCount * step;
   const int x = centerX(W);
   const int y = std::max(2, (scr_.rows() - H) / 2);
   ui::panel(scr_, x, y, W, H);
@@ -294,7 +305,7 @@ void App::drawMainMenu() {
 
   for (int i = 0; i < kMenuItemCount; ++i) {
     const bool sel = (i == menuSel_);
-    const int ry = y + 6 + i * 2;
+    const int ry = y + 6 + i * step;
     const int bg = sel ? theme::BG_SEL : theme::BG_PANEL;
     if (sel) scr_.fill(x + 2, ry, W - 4, 1, tui::Style(theme::TEXT, bg));
     scr_.put(x + 3, ry, sel ? "\u25b8" : " ", tui::Style(theme::ACCENT, bg).B());
@@ -319,18 +330,22 @@ void App::keyMainMenu(int key) {
         screen_ = ScreenId::Setup;
         break;
       case 1:
-        onlineBeginConnect();
-        screen_ = ScreenId::Online;
+        onlineMenuSel_ = 0;
+        screen_ = ScreenId::OnlineMenu;
         break;
       case 2:
         pubChatBeginConnect();
         screen_ = ScreenId::PublicChat;
         break;
       case 3:
+        moreSel_ = 0;
+        screen_ = ScreenId::MoreGames;
+        break;
+      case 4:
         helpScroll_ = 0;
         screen_ = ScreenId::Help;
         break;
-      case 4:
+      case 5:
         settingSel_ = 0;
         editField_ = -1;
         screen_ = ScreenId::Settings;
@@ -536,7 +551,8 @@ void App::keySingle(int key) {
       single_.curC = (single_.curC + 1) % n;
       break;
     case tui::KEY_ENTER: case ' ':
-      singlePlace(single_.curR, single_.curC);
+      if (single_.over) restartSingleRound();
+      else singlePlace(single_.curR, single_.curC);
       break;
     case 'u': case 'U': {
       if (single_.over) break;
@@ -571,20 +587,22 @@ void App::drawSingle() {
   const int bw = ui::boardWidth(n);
 
   // player strip
-  const int sy = oy - 3;
+  const int sy = std::max(2, oy - 3);
   const std::string L = " " + ui::markGlyph(1) + "  You ";
   const std::string R = " " + ui::markGlyph(2) + "  Bot ";
+  const std::string mid = "W " + std::to_string(single_.win) + " \u00b7 D " +
+                          std::to_string(single_.draw) + " \u00b7 L " + std::to_string(single_.lose);
   const bool lActive = (!single_.over && single_.turn == 1);
   const bool rActive = (!single_.over && single_.turn == 2);
   auto pillStyle = [&](bool active, int mark) {
     return tui::Style(active ? theme::TEXT : theme::MUTED, active ? ui::markBg(mark) : theme::BG).B();
   };
-  scr_.put(ox, sy, L, pillStyle(lActive, 1));
-  scr_.put(ox + bw - tui::textWidth(R), sy, R, pillStyle(rActive, 2));
-
-  const std::string mid = "W " + std::to_string(single_.win) + " \u00b7 D " +
-                          std::to_string(single_.draw) + " \u00b7 L " + std::to_string(single_.lose);
-  scr_.textCentered(ox, sy, bw, mid, tui::Style(theme::MUTED, theme::BG));
+  const int stripW = std::min(scr_.cols() - 2,
+                              std::max(bw, tui::textWidth(L) + tui::textWidth(mid) + tui::textWidth(R) + 6));
+  const int stripX = std::max(1, ox + (bw - stripW) / 2);
+  scr_.put(stripX, sy, L, pillStyle(lActive, 1));
+  scr_.put(stripX + stripW - tui::textWidth(R), sy, R, pillStyle(rActive, 2));
+  scr_.textCentered(stripX, sy, stripW, mid, tui::Style(theme::MUTED, theme::BG));
 
   ui::BoardView v;
   v.curR = single_.curR;
@@ -596,7 +614,7 @@ void App::drawSingle() {
   ui::board(scr_, single_.board, ox, oy, v);
 
   // status
-  const int statY = oy + ui::boardHeight(n) + 1;
+  const int statY = std::min(scr_.rows() - 2, oy + ui::boardHeight(n) + 1);
   std::string status;
   int sfg = theme::TEXT_SOFT;
   if (single_.over) {
@@ -640,6 +658,70 @@ void App::layoutBoard(int n, int reserveTop, int reserveBottom, int& ox, int& oy
 }
 
 // ---------------------------------------------------------------------------
+// ONLINE GAME SELECTOR
+// ---------------------------------------------------------------------------
+namespace {
+struct OnlineGameOpt {
+  const char* id;
+  const char* label;
+  const char* desc;
+};
+const OnlineGameOpt kOnlineGames[] = {
+    {"tictactoe", "TicTacToe", "3 rounds (3x3, 4x4, 5x5) \u00b7 classic online match"},
+    {"connect4", "Connect Four", "3 rounds (7x6) \u00b7 4-in-a-row drop duel"},
+    {"gomoku", "Gomoku 9x9", "9x9 board \u00b7 first to 5-in-a-row wins"},
+    {"othello", "Othello / Reversi", "8x8 board \u00b7 flip opponent discs, most discs wins"},
+    {"battleship", "Battleship 8x8", "8x8 naval radar \u00b7 sink all 5 enemy ships (14 hits)"},
+    {"2048", "2048 Duel", "90-second live race \u00b7 highest 2048 score wins"},
+    {"back", "Back", "Return to main menu"},
+};
+const int kOnlineGameCount = static_cast<int>(sizeof(kOnlineGames) / sizeof(kOnlineGames[0]));
+}  // namespace
+
+void App::drawOnlineMenu() {
+  ui::titleBar(scr_, "TICTACTOE TUI \u00b7 Play Online", net::displayHost(cfg_.host));
+
+  const int step = (scr_.rows() >= 25) ? 2 : 1;
+  const int W = std::max(44, std::min(scr_.cols() - 6, 62));
+  const int H = 7 + kOnlineGameCount * step;
+  const int x = centerX(W);
+  const int y = std::max(2, (scr_.rows() - H) / 2);
+  ui::panel(scr_, x, y, W, H, " SELECT ONLINE GAME ");
+
+  scr_.textCentered(x + 1, y + 2, W - 2, "Choose a 1v1 encrypted online mode",
+                    tui::Style(theme::TEXT_SOFT, theme::BG_PANEL));
+
+  for (int i = 0; i < kOnlineGameCount; ++i) {
+    const bool sel = (i == onlineMenuSel_);
+    const int ry = y + 4 + i * step;
+    const int bg = sel ? theme::BG_SEL : theme::BG_PANEL;
+    if (sel) scr_.fill(x + 2, ry, W - 4, 1, tui::Style(theme::TEXT, bg));
+    scr_.put(x + 3, ry, sel ? "\u25b8" : " ", tui::Style(theme::ACCENT, bg).B());
+    scr_.put(x + 5, ry, kOnlineGames[i].label,
+             tui::Style(sel ? theme::TEXT : theme::TEXT_SOFT, bg).B());
+  }
+
+  scr_.textCentered(x + 1, y + H - 2, W - 2, kOnlineGames[onlineMenuSel_].desc,
+                    tui::Style(theme::MUTED, theme::BG_PANEL));
+  ui::footer(scr_, {{"\u2191\u2193", "select"}, {"Enter", "find match"}, {"Esc", "menu"}});
+}
+
+void App::keyOnlineMenu(int key) {
+  if (key == tui::KEY_UP) onlineMenuSel_ = (onlineMenuSel_ + kOnlineGameCount - 1) % kOnlineGameCount;
+  else if (key == tui::KEY_DOWN) onlineMenuSel_ = (onlineMenuSel_ + 1) % kOnlineGameCount;
+  else if (key == tui::KEY_ESC) screen_ = ScreenId::MainMenu;
+  else if (key == tui::KEY_ENTER) {
+    if (onlineMenuSel_ == kOnlineGameCount - 1) {
+      screen_ = ScreenId::MainMenu;
+      return;
+    }
+    online_.game = kOnlineGames[onlineMenuSel_].id;
+    onlineBeginConnect();
+    screen_ = ScreenId::Online;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // ONLINE
 // ---------------------------------------------------------------------------
 void App::onlineBeginConnect() {
@@ -648,13 +730,20 @@ void App::onlineBeginConnect() {
   online_.phase = OnlineState::Connecting;
   online_.oppNick.clear();
   online_.myMark = 1;
-  online_.totalRounds = 3;
+  online_.totalRounds = (online_.game == "tictactoe" || online_.game == "connect4") ? 3 : 1;
   online_.roundIdx = 0;
   online_.size = 3;
   online_.winLen = 3;
   online_.starter = 1;
   online_.turn = 1;
   online_.board.reset(3);
+  std::memset(online_.c4, 0, sizeof(online_.c4));
+  std::memset(online_.oth, 0, sizeof(online_.oth));
+  std::memset(online_.bsOwn, 0, sizeof(online_.bsOwn));
+  std::memset(online_.bsEnemy, 0, sizeof(online_.bsEnemy));
+  online_.duel2048.reset();
+  online_.duelStartMs = 0;
+  online_.duelDurationSec = 90;
   online_.curR = online_.curC = 1;
   online_.lastR = online_.lastC = -1;
   online_.youScore = online_.oppScore = 0;
@@ -721,7 +810,8 @@ void App::handleServerLine(const std::string& line) {
     return;
   }
   if (cmd == "HELLO_OK") {
-    online_.net.sendLine("FIND");
+    if (online_.game == "tictactoe" || online_.game.empty()) online_.net.sendLine("FIND");
+    else online_.net.sendLine("FIND " + online_.game);
     online_.phase = OnlineState::Searching;
     online_.status = "Searching for opponent...";
     online_.searchStart = nowMs();
@@ -755,7 +845,7 @@ void App::handleServerLine(const std::string& line) {
   if (cmd == "ROUND_BEGIN" && t.size() >= 8) {
     online_.roundIdx = std::atoi(t[1].c_str());
     online_.totalRounds = std::max(1, std::atoi(t[2].c_str()));
-    const int size = clampInt(std::atoi(t[3].c_str()), 3, 8);
+    const int size = clampInt(std::atoi(t[3].c_str()), 3, 9);
     online_.winLen = std::atoi(t[4].c_str());
     online_.myMark = std::atoi(t[5].c_str()) == 1 ? 1 : 2;
     online_.starter = std::atoi(t[6].c_str()) == 1 ? 1 : 2;
@@ -771,11 +861,114 @@ void App::handleServerLine(const std::string& line) {
     online_.status = "Round " + std::to_string(online_.roundIdx) + " started";
     return;
   }
+  if (cmd == "C4_BEGIN" && t.size() >= 8) {
+    online_.game = "connect4";
+    online_.roundIdx = std::atoi(t[1].c_str());
+    online_.totalRounds = std::max(1, std::atoi(t[2].c_str()));
+    online_.myMark = std::atoi(t[5].c_str()) == 1 ? 1 : 2;
+    online_.starter = std::atoi(t[6].c_str()) == 1 ? 1 : 2;
+    online_.turn = std::atoi(t[7].c_str()) == 1 ? 1 : 2;
+    std::memset(online_.c4, 0, sizeof(online_.c4));
+    online_.curR = 0;
+    online_.curC = 3;
+    online_.lastR = online_.lastC = -1;
+    online_.line.clear();
+    online_.roundOver = false;
+    online_.roundResult.clear();
+    online_.phase = OnlineState::Playing;
+    online_.status = "Round " + std::to_string(online_.roundIdx) + " started";
+    return;
+  }
+  if (cmd == "OTH_BEGIN" && t.size() >= 3) {
+    online_.game = "othello";
+    online_.roundIdx = 1;
+    online_.totalRounds = 1;
+    online_.myMark = std::atoi(t[1].c_str()) == 1 ? 1 : 2;
+    online_.turn = std::atoi(t[2].c_str()) == 1 ? 1 : 2;
+    online_.curR = 3;
+    online_.curC = 3;
+    online_.roundOver = false;
+    online_.phase = OnlineState::Playing;
+    online_.status = "Othello match started";
+    return;
+  }
+  if (cmd == "OTH_STATE" && t.size() >= 5 && t[1].size() == 64) {
+    for (int r = 0; r < 8; ++r)
+      for (int c = 0; c < 8; ++c)
+        online_.oth[r][c] = t[1][static_cast<size_t>(r * 8 + c)] - '0';
+    const int s1 = std::atoi(t[2].c_str());
+    const int s2 = std::atoi(t[3].c_str());
+    online_.youScore = (online_.myMark == 1) ? s1 : s2;
+    online_.oppScore = (online_.myMark == 1) ? s2 : s1;
+    online_.turn = std::atoi(t[4].c_str());
+    return;
+  }
+  if (cmd == "BS_BEGIN" && t.size() >= 4 && t[3].size() == 64) {
+    online_.game = "battleship";
+    online_.roundIdx = 1;
+    online_.totalRounds = 1;
+    online_.myMark = std::atoi(t[1].c_str()) == 1 ? 1 : 2;
+    online_.turn = std::atoi(t[2].c_str()) == 1 ? 1 : 2;
+    std::memset(online_.bsEnemy, 0, sizeof(online_.bsEnemy));
+    for (int r = 0; r < 8; ++r)
+      for (int c = 0; c < 8; ++c)
+        online_.bsOwn[r][c] = (t[3][static_cast<size_t>(r * 8 + c)] == '1') ? 1 : 0;
+    online_.curR = 3;
+    online_.curC = 3;
+    online_.roundOver = false;
+    online_.phase = OnlineState::Playing;
+    online_.status = "Fire at enemy radar! (14 ship cells)";
+    return;
+  }
+  if (cmd == "BS_SHOT" && t.size() >= 8) {
+    const int shooter = std::atoi(t[1].c_str());
+    const int r = std::atoi(t[2].c_str());
+    const int c = std::atoi(t[3].c_str());
+    const bool hit = (t[4] == "HIT");
+    online_.youScore = std::atoi(t[5].c_str());
+    online_.oppScore = std::atoi(t[6].c_str());
+    online_.turn = std::atoi(t[7].c_str());
+    if (r >= 0 && r < 8 && c >= 0 && c < 8) {
+      if (shooter == online_.myMark) {
+        online_.bsEnemy[r][c] = hit ? 2 : 1;
+        online_.status = hit ? "DIRECT HIT!" : "Splash (miss)";
+      } else {
+        online_.bsOwn[r][c] = hit ? 2 : 3;
+        online_.status = hit ? "Enemy hit your ship!" : "Enemy missed!";
+      }
+    }
+    return;
+  }
+  if (cmd == "DUEL_BEGIN" && t.size() >= 2) {
+    online_.game = "2048";
+    online_.roundIdx = 1;
+    online_.totalRounds = 1;
+    online_.duelDurationSec = std::max(10, std::atoi(t[1].c_str()));
+    online_.duelStartMs = nowMs();
+    online_.duel2048.reset();
+    online_.youScore = 0;
+    online_.oppScore = 0;
+    online_.roundOver = false;
+    online_.phase = OnlineState::Playing;
+    online_.status = "Race for highest 2048 score!";
+    return;
+  }
+  if (cmd == "OPP_SCORE" && t.size() >= 2) {
+    online_.oppScore = std::atoi(t[1].c_str());
+    return;
+  }
   if (cmd == "MOVE" && t.size() >= 4) {
     const int r = std::atoi(t[1].c_str());
     const int c = std::atoi(t[2].c_str());
     const int mark = std::atoi(t[3].c_str());
-    if (online_.board.place(r, c, mark)) {
+    if (online_.game == "connect4") {
+      if (r >= 0 && r < 6 && c >= 0 && c < 7) {
+        online_.c4[r][c] = mark;
+        online_.lastR = r;
+        online_.lastC = c;
+        online_.turn = (mark == 1) ? 2 : 1;
+      }
+    } else if (online_.board.place(r, c, mark)) {
       online_.lastR = r;
       online_.lastC = c;
       online_.turn = (mark == 1) ? 2 : 1;
@@ -804,6 +997,7 @@ void App::handleServerLine(const std::string& line) {
     online_.youScore = std::atoi(t[2].c_str());
     online_.oppScore = std::atoi(t[3].c_str());
     online_.matchResult = (res == "WIN") ? 1 : (res == "LOSE" ? -1 : 0);
+    online_.chatActive = false;
     online_.phase = OnlineState::MatchOver;
     applyWinStats(online_.matchResult);
     return;
@@ -978,6 +1172,46 @@ void App::keyOnline(int key) {
     screen_ = ScreenId::MainMenu;
     return;
   }
+  if (online_.game == "2048") {
+    const int prevScore = online_.duel2048.score();
+    const bool prevOver = online_.duel2048.isOver();
+    if (key == tui::KEY_LEFT || key == tui::KEY_RIGHT || key == tui::KEY_UP || key == tui::KEY_DOWN ||
+        key == 'w' || key == 'W' || key == 'a' || key == 'A' ||
+        key == 's' || key == 'S' || key == 'd' || key == 'D') {
+      online_.duel2048.handleKey(key);
+      online_.youScore = online_.duel2048.score();
+      if (online_.youScore != prevScore || online_.duel2048.isOver() != prevOver) {
+        online_.net.sendLine("SCORE " + std::to_string(online_.youScore) + " " +
+                             (online_.duel2048.isOver() ? "1" : "0"));
+      }
+    }
+    return;
+  }
+  if (online_.game == "connect4") {
+    if (key == tui::KEY_LEFT || key == 'a' || key == 'A') online_.curC = (online_.curC + 6) % 7;
+    else if (key == tui::KEY_RIGHT || key == 'd' || key == 'D') online_.curC = (online_.curC + 1) % 7;
+    else if ((key == tui::KEY_ENTER || key == ' ' || key == tui::KEY_DOWN) && myTurnOnline()) {
+      online_.net.sendLine("MOVE 0 " + std::to_string(online_.curC));
+    }
+    return;
+  }
+  if (online_.game == "othello" || online_.game == "battleship") {
+    switch (key) {
+      case tui::KEY_UP: case 'w': case 'W': online_.curR = (online_.curR + 7) % 8; break;
+      case tui::KEY_DOWN: case 's': case 'S': online_.curR = (online_.curR + 1) % 8; break;
+      case tui::KEY_LEFT: case 'a': case 'A': online_.curC = (online_.curC + 7) % 8; break;
+      case tui::KEY_RIGHT: case 'd': case 'D': online_.curC = (online_.curC + 1) % 8; break;
+      case tui::KEY_ENTER: case ' ':
+        if (myTurnOnline()) {
+          online_.net.sendLine("MOVE " + std::to_string(online_.curR) + " " +
+                               std::to_string(online_.curC));
+        }
+        break;
+      default: break;
+    }
+    return;
+  }
+
   const int n = online_.board.size();
   switch (key) {
     case tui::KEY_UP: case 'w': case 'W':
@@ -1074,11 +1308,30 @@ void App::drawOnlineChat(int x, int y, int w, int h) {
 
 void App::drawOnline() {
   const std::string hostLabel = net::displayHost(cfg_.host);
-  const std::string right = online_.phase == OnlineState::Playing && online_.roundIdx > 0
-                                ? "Round " + std::to_string(online_.roundIdx) + "/" +
-                                      std::to_string(online_.totalRounds) + "  \u00b7  " +
-                                      std::to_string(online_.size) + "x" + std::to_string(online_.size)
-                                : "online";
+  std::string gameTitle = "TicTacToe";
+  if (online_.game == "connect4") gameTitle = "Connect Four";
+  else if (online_.game == "gomoku") gameTitle = "Gomoku 9x9";
+  else if (online_.game == "othello") gameTitle = "Othello 8x8";
+  else if (online_.game == "battleship") gameTitle = "Battleship 8x8";
+  else if (online_.game == "2048") gameTitle = "2048 Duel";
+
+  std::string right = gameTitle;
+  if (online_.phase == OnlineState::Playing) {
+    if (online_.game == "2048" && online_.duelStartMs > 0) {
+      const int elapsed = static_cast<int>((nowMs() - online_.duelStartMs) / 1000);
+      const int rem = std::max(0, online_.duelDurationSec - elapsed);
+      right = gameTitle + "  \u00b7  " + std::to_string(rem) + "s";
+    } else if (online_.game == "battleship") {
+      int ownAlive = 0;
+      for (int r = 0; r < 8; ++r)
+        for (int c = 0; c < 8; ++c)
+          if (online_.bsOwn[r][c] == 1) ++ownAlive;
+      right = gameTitle + "  \u00b7  Fleet " + std::to_string(ownAlive) + "/14";
+    } else if (online_.roundIdx > 0 && online_.totalRounds > 1) {
+      right = "Round " + std::to_string(online_.roundIdx) + "/" +
+              std::to_string(online_.totalRounds) + "  \u00b7  " + gameTitle;
+    }
+  }
   ui::titleBar(scr_, "TICTACTOE TUI \u00b7 Online", right);
 
   if (online_.phase == OnlineState::Connecting || online_.phase == OnlineState::Searching ||
@@ -1102,7 +1355,7 @@ void App::drawOnline() {
 
     const std::string dots(static_cast<size_t>((frames_ / 6) % 4), '.');
     const std::string head =
-        online_.phase == OnlineState::Connecting ? "Connecting to server" : "Searching for opponent";
+        online_.phase == OnlineState::Connecting ? "Connecting to server" : "Searching (" + gameTitle + ")";
     scr_.textCentered(x + 1, y + 3, W - 2, spin(frames_) + "  " + head + dots,
                       tui::Style(theme::ACCENT, theme::BG_PANEL).B());
     scr_.textCentered(x + 1, y + 5, W - 2,
@@ -1110,35 +1363,45 @@ void App::drawOnline() {
                       tui::Style(theme::TEXT_SOFT, theme::BG_PANEL));
     scr_.textCentered(x + 1, y + 6, W - 2, "elapsed: " + secsSince(online_.searchStart),
                       tui::Style(theme::MUTED, theme::BG_PANEL));
-    scr_.textCentered(x + 1, y + 8, W - 2, "3 rounds \u00b7 3x3, 4x4, 5x5 \u00b7 3 pts per win",
+    scr_.textCentered(x + 1, y + 8, W - 2, "X25519 + ViChaos v3 E2E encrypted match",
                       tui::Style(theme::FAINT, theme::BG_PANEL));
     ui::footer(scr_, {{"Esc", "cancel"}});
     return;
   }
 
-  // Playing / MatchOver
-  const int n = online_.board.size();
-  const int bw = ui::boardWidth(n);
-  const int bh = ui::boardHeight(n);
-  const bool sideChat = (scr_.cols() >= 76 && scr_.cols() >= bw + 44);
-  const int chatW = sideChat ? std::min(34, std::max(26, scr_.cols() - bw - 20)) : 0;
-  const int leftW = sideChat ? (scr_.cols() - chatW - 3) : scr_.cols();
+  // Playing / MatchOver: compute board bounding box for active game mode
+  int bw = 13, bh = 7;
+  if (online_.game == "connect4") {
+    bw = 7 * 4 + 1;
+    bh = 6 * 2 + 1;
+  } else if (online_.game == "othello" || online_.game == "battleship") {
+    bw = 8 * 3 + 2;
+    bh = 8 * 2 + 1;
+  } else if (online_.game == "2048") {
+    bw = 4 * 7 + 2;
+    bh = 4 * 2 + 5;
+  } else {
+    bw = ui::boardWidth(online_.board.size());
+    bh = ui::boardHeight(online_.board.size());
+  }
 
-  // Stacked vertical chat panel for portrait / Android views
-  const bool stackedChat = (!sideChat && scr_.rows() >= bh + 15);
+  const bool sideChat = (scr_.cols() >= 76 && scr_.cols() >= bw + 40);
+  const int chatW = sideChat ? std::min(34, std::max(26, scr_.cols() - bw - 18)) : 0;
+  const int leftW = sideChat ? (scr_.cols() - chatW - 3) : scr_.cols();
+  const bool stackedChat = (!sideChat && scr_.rows() >= bh + 14);
 
   int ox = 0, oy = 0;
   if (stackedChat) {
-    ox = std::max(4, (scr_.cols() - bw) / 2);
+    ox = std::max(2, (scr_.cols() - bw) / 2);
     oy = 4;
   } else {
-    layoutBoard(n, 5, sideChat ? 3 : 4, ox, oy);
-    if (sideChat) {
-      ox = std::max(4, (leftW - bw) / 2);
-    }
+    ox = std::max(2, (leftW - bw) / 2);
+    const int avail = scr_.rows() - 5 - (sideChat ? 3 : 4);
+    oy = std::max(4, 4 + std::max(0, (avail - bh) / 2));
+    if (oy + bh > scr_.rows() - 3) oy = std::max(3, scr_.rows() - 3 - bh);
   }
 
-  const int sy = std::max(2, oy - 2 - (stackedChat ? 0 : 1));
+  const int sy = std::max(2, oy - 2);
   const int youMark = online_.myMark;
   const int oppMark = youMark == 1 ? 2 : 1;
   const std::string L = " " + ui::markGlyph(youMark) + "  You ";
@@ -1146,8 +1409,10 @@ void App::drawOnline() {
   if (tui::textWidth(oppShort) > 12) oppShort = oppShort.substr(0, 12);
   const std::string R = " " + ui::markGlyph(oppMark) + "  " + oppShort + " ";
 
-  const bool lActive = myTurnOnline();
-  const bool rActive = online_.phase == OnlineState::Playing && !online_.roundOver && !lActive;
+  const bool lActive = (online_.game == "2048") ? (online_.phase == OnlineState::Playing) : myTurnOnline();
+  const bool rActive = (online_.game == "2048")
+                           ? (online_.phase == OnlineState::Playing)
+                           : (online_.phase == OnlineState::Playing && !online_.roundOver && !lActive);
   auto pillStyle = [&](bool active, int mark) {
     return tui::Style(active ? theme::TEXT : theme::MUTED, active ? ui::markBg(mark) : theme::BG).B();
   };
@@ -1160,21 +1425,117 @@ void App::drawOnline() {
   const std::string mid = std::to_string(online_.youScore) + " : " + std::to_string(online_.oppScore);
   scr_.textCentered(stripX, sy, stripW, mid, tui::Style(theme::GOLD, theme::BG).B());
 
-  ui::BoardView v;
-  v.curR = online_.curR;
-  v.curC = online_.curC;
-  v.lastR = online_.lastR;
-  v.lastC = online_.lastC;
-  v.line = online_.line;
-  v.cursor = myTurnOnline() && !online_.chatActive;
-  ui::board(scr_, online_.board, ox, oy, v);
+  // Render active online game board
+  if (online_.game == "connect4") {
+    if (myTurnOnline() && !online_.chatActive) {
+      scr_.put(ox + online_.curC * 4 + 2, oy - 1, "\u25bc", tui::Style(theme::GOLD, theme::BG).B());
+    }
+    auto inWin = [&](int r, int c) {
+      for (const auto& p : online_.line)
+        if (p.first == r && p.second == c) return true;
+      return false;
+    };
+    const tui::Style bSt(theme::BORDER, theme::BG_PANEL);
+    scr_.fill(ox, oy, bw, bh, tui::Style(theme::TEXT, theme::BG_PANEL));
+    for (int r = 0; r <= 6; ++r)
+      for (int c = 0; c < 7; ++c) scr_.hline(ox + c * 4 + 1, oy + r * 2, 3, bSt);
+    for (int c = 0; c <= 7; ++c)
+      for (int r = 0; r < 6; ++r) scr_.vline(ox + c * 4, oy + r * 2 + 1, 1, bSt);
+    for (int r = 0; r <= 6; ++r)
+      for (int c = 0; c <= 7; ++c) {
+        std::string g = (r == 0) ? (c == 0 ? "\u250c" : (c == 7 ? "\u2510" : "\u252c"))
+                        : (r == 6) ? (c == 0 ? "\u2514" : (c == 7 ? "\u2518" : "\u2534"))
+                                   : (c == 0 ? "\u251c" : (c == 7 ? "\u2524" : "\u253c"));
+        scr_.put(ox + c * 4, oy + r * 2, g, bSt);
+      }
+    for (int r = 0; r < 6; ++r) {
+      for (int c = 0; c < 7; ++c) {
+        const int val = online_.c4[r][c];
+        const bool win = inWin(r, c);
+        const bool hi = (myTurnOnline() && !online_.chatActive && c == online_.curC && val == 0);
+        int bg = win ? theme::BG_WIN : (hi ? theme::BG_SEL : theme::BG_PANEL);
+        int fg = win ? theme::GOLD : (val == 1 ? theme::X_COLOR : (val == 2 ? theme::O_COLOR : theme::FAINT));
+        tui::Style st(fg, bg);
+        if (val != 0) st.bold = true;
+        scr_.put(ox + c * 4 + 1, oy + r * 2 + 1, "   ", st);
+        if (val != 0) scr_.put(ox + c * 4 + 2, oy + r * 2 + 1, "\u25cf", st);
+      }
+    }
+  } else if (online_.game == "othello") {
+    ui::panel(scr_, ox, oy, bw, bh);
+    for (int r = 0; r < 8; ++r) {
+      for (int c = 0; c < 8; ++c) {
+        const int x = ox + 1 + c * 3;
+        const int y = oy + 1 + r * 2;
+        const int val = online_.oth[r][c];
+        const bool cur = (myTurnOnline() && !online_.chatActive && r == online_.curR && c == online_.curC);
+        int bg = cur ? theme::BG_FOCUS : theme::BG_PANEL;
+        int fg = val == 1 ? theme::X_COLOR : (val == 2 ? theme::O_COLOR : (cur ? theme::ACCENT : theme::FAINT));
+        tui::Style st(fg, bg);
+        st.bold = (val != 0);
+        const std::string sym = (val != 0) ? "\u25cf" : (cur ? "+" : "\u00b7");
+        scr_.put(x, y, " " + sym + " ", st);
+      }
+    }
+  } else if (online_.game == "battleship") {
+    ui::panel(scr_, ox, oy, bw, bh, " ENEMY RADAR ");
+    for (int r = 0; r < 8; ++r) {
+      for (int c = 0; c < 8; ++c) {
+        const int x = ox + 1 + c * 3;
+        const int y = oy + 1 + r * 2;
+        const int val = online_.bsEnemy[r][c];
+        const bool cur = (myTurnOnline() && !online_.chatActive && r == online_.curR && c == online_.curC);
+        int bg = cur ? theme::BG_FOCUS : (val == 2 ? theme::BG_BAD : theme::BG_PANEL);
+        int fg = val == 2 ? theme::GOLD : (val == 1 ? theme::MUTED : (cur ? theme::ACCENT : 24));
+        tui::Style st(fg, bg);
+        st.bold = (val == 2 || cur);
+        const std::string sym = (val == 2) ? "X" : (val == 1 ? "\u00b7" : "~");
+        scr_.put(x, y, " " + sym + " ", st);
+      }
+    }
+  } else if (online_.game == "2048") {
+    ui::panel(scr_, ox, oy, bw, bh, " 2048 DUEL ");
+    for (int r = 0; r < 4; ++r) {
+      for (int c = 0; c < 4; ++c) {
+        const int val = online_.duel2048.cellAt(r, c);
+        int fg = theme::FAINT, bg = theme::BG_SEL;
+        if (val == 2) { fg = 255; bg = 239; }
+        else if (val == 4) { fg = 255; bg = 241; }
+        else if (val == 8) { fg = 232; bg = 215; }
+        else if (val == 16) { fg = 232; bg = 209; }
+        else if (val == 32) { fg = 255; bg = 203; }
+        else if (val == 64) { fg = 255; bg = 196; }
+        else if (val == 128) { fg = 232; bg = 221; }
+        else if (val == 256) { fg = 232; bg = 220; }
+        else if (val >= 512) { fg = 232; bg = 48; }
+        tui::Style st(fg, bg);
+        st.bold = (val != 0);
+        const int tx = ox + 2 + c * 7;
+        const int ty = oy + 1 + r * 3;
+        scr_.fill(tx, ty, 6, 2, st);
+        scr_.put(tx, ty, padCenter(val == 0 ? "\u00b7" : std::to_string(val), 6), st);
+      }
+    }
+  } else {
+    ui::BoardView v;
+    v.curR = online_.curR;
+    v.curC = online_.curC;
+    v.lastR = online_.lastR;
+    v.lastC = online_.lastC;
+    v.line = online_.line;
+    v.cursor = myTurnOnline() && !online_.chatActive;
+    ui::board(scr_, online_.board, ox, oy, v);
+  }
 
-  const int statY = oy + bh + 1;
+  const int statY = std::min(scr_.rows() - 2, oy + bh + 1);
   std::string status;
   int sfg = theme::TEXT_SOFT;
   if (online_.phase == OnlineState::MatchOver) {
     status = "Match finished";
     sfg = theme::MUTED;
+  } else if (online_.game == "2048") {
+    status = online_.duel2048.isOver() ? "Board locked \u00b7 waiting for timer" : "Slide tiles fast! " + spin(frames_);
+    sfg = theme::ACCENT;
   } else if (online_.roundOver) {
     if (online_.roundResult == "WIN") {
       status = "\u2605  ROUND WON (+3 pts)  \u2605";
@@ -1194,7 +1555,7 @@ void App::drawOnline() {
     sfg = theme::ACCENT2;
   }
   scr_.textCentered(0, statY, leftW, status, tui::Style(sfg, theme::BG).B());
-  if (!stackedChat && !online_.status.empty())
+  if (!online_.status.empty() && statY + 1 < scr_.rows() - 1)
     scr_.textCentered(0, statY + 1, leftW, online_.status,
                       tui::Style(theme::MUTED, theme::BG));
 
@@ -1207,7 +1568,7 @@ void App::drawOnline() {
   } else if (stackedChat) {
     const int stackW = std::max(36, std::min(scr_.cols() - 4, 62));
     const int stackX = centerX(stackW);
-    const int stackY = statY + 2;
+    const int stackY = statY + (online_.status.empty() ? 2 : 3);
     const int stackH = (scr_.rows() - 1) - stackY;
     if (stackH >= 6) {
       drawOnlineChat(stackX, stackY, stackW, stackH);
@@ -1603,6 +1964,92 @@ void App::drawPublicChat() {
   scr_.put(x + 2, inY, "> " + shown + "\u2588", tui::Style(theme::GOLD, theme::BG_SEL).B());
 
   ui::footer(scr_, {{"Enter", "send"}, {"Esc", "leave"}, {"Ctrl-C", "quit"}});
+}
+
+// ---------------------------------------------------------------------------
+// MORE GAMES
+// ---------------------------------------------------------------------------
+namespace {
+const MenuItem kMoreGames[] = {
+    {"Connect Four", "7x6 strategy drop \u00b7 player vs bot"},
+    {"2048", "4x4 sliding tile puzzle \u00b7 reach 2048"},
+    {"Snake", "Classic real-time arcade \u00b7 eat & grow"},
+    {"Minesweeper", "9x9 minefield \u00b7 10 mines \u00b7 safe first move"},
+    {"Back", "Return to main menu"},
+};
+const int kMoreGamesCount = static_cast<int>(sizeof(kMoreGames) / sizeof(kMoreGames[0]));
+}  // namespace
+
+void App::drawMoreGames() {
+  ui::titleBar(scr_, "TICTACTOE TUI \u00b7 More Games", "arcade & puzzles");
+
+  const int W = std::max(44, std::min(scr_.cols() - 6, 58));
+  const int H = 17;
+  const int x = centerX(W);
+  const int y = std::max(2, (scr_.rows() - H) / 2);
+  ui::panel(scr_, x, y, W, H, " MORE GAMES ");
+
+  scr_.textCentered(x + 1, y + 2, W - 2, "Select a built-in terminal game",
+                    tui::Style(theme::TEXT_SOFT, theme::BG_PANEL));
+
+  for (int i = 0; i < kMoreGamesCount; ++i) {
+    const bool sel = (i == moreSel_);
+    const int ry = y + 4 + i * 2;
+    const int bg = sel ? theme::BG_SEL : theme::BG_PANEL;
+    if (sel) scr_.fill(x + 2, ry, W - 4, 1, tui::Style(theme::TEXT, bg));
+    scr_.put(x + 3, ry, sel ? "\u25b8" : " ", tui::Style(theme::ACCENT, bg).B());
+    scr_.put(x + 5, ry, kMoreGames[i].label,
+             tui::Style(sel ? theme::TEXT : theme::TEXT_SOFT, bg).B());
+  }
+
+  scr_.textCentered(x + 1, y + H - 2, W - 2, kMoreGames[moreSel_].desc,
+                    tui::Style(theme::MUTED, theme::BG_PANEL));
+  ui::footer(scr_, {{"\u2191\u2193", "select"}, {"Enter", "play"}, {"Esc", "menu"}});
+}
+
+void App::keyMoreGames(int key) {
+  if (key == tui::KEY_UP) moreSel_ = (moreSel_ + kMoreGamesCount - 1) % kMoreGamesCount;
+  else if (key == tui::KEY_DOWN) moreSel_ = (moreSel_ + 1) % kMoreGamesCount;
+  else if (key == tui::KEY_ESC) screen_ = ScreenId::MainMenu;
+  else if (key == tui::KEY_ENTER) {
+    if (moreSel_ == 4) {
+      screen_ = ScreenId::MainMenu;
+      return;
+    }
+    activeMini_ = static_cast<mini::GameId>(moreSel_);
+    switch (activeMini_) {
+      case mini::GameId::Connect4: c4_.reset(); break;
+      case mini::GameId::Game2048: g2048_.reset(); break;
+      case mini::GameId::Snake: snake_.reset(nowMs()); break;
+      case mini::GameId::Minesweeper: mines_.reset(); break;
+      default: break;
+    }
+    screen_ = ScreenId::MiniGame;
+  }
+}
+
+void App::drawMiniGame() {
+  switch (activeMini_) {
+    case mini::GameId::Connect4: c4_.draw(scr_, frames_); break;
+    case mini::GameId::Game2048: g2048_.draw(scr_); break;
+    case mini::GameId::Snake: snake_.draw(scr_); break;
+    case mini::GameId::Minesweeper: mines_.draw(scr_); break;
+    default: break;
+  }
+}
+
+void App::keyMiniGame(int key) {
+  if (key == tui::KEY_ESC) {
+    screen_ = ScreenId::MoreGames;
+    return;
+  }
+  switch (activeMini_) {
+    case mini::GameId::Connect4: c4_.handleKey(key, nowMs()); break;
+    case mini::GameId::Game2048: g2048_.handleKey(key); break;
+    case mini::GameId::Snake: snake_.handleKey(key, nowMs()); break;
+    case mini::GameId::Minesweeper: mines_.handleKey(key); break;
+    default: break;
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -8,9 +8,9 @@ const int DIRS[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
 
 int winLengthFor(int size) { return size <= 3 ? 3 : 4; }
 
-void Board::reset(int n) {
-  size_ = std::max(3, std::min(8, n));
-  winLen_ = winLengthFor(size_);
+void Board::reset(int n, int customWinLen) {
+  size_ = std::max(3, std::min(9, n));
+  winLen_ = (customWinLen > 0) ? customWinLen : winLengthFor(size_);
   cells_.assign(static_cast<size_t>(size_) * static_cast<size_t>(size_), 0);
 }
 

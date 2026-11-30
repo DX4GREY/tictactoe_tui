@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -19,6 +20,10 @@ constexpr int kRoundSizes[kRounds] = {3, 4, 5};
 constexpr int kPtsWin = 3;
 constexpr int kPtsDraw = 1;
 constexpr int kPtsLose = 0;
+
+enum class GameMode { TicTacToe, Connect4, Gomoku, Othello, Battleship, Duel2048 };
+GameMode parseGameMode(const std::string& name);
+const char* gameModeName(GameMode m);
 
 // ---------------------------------------------------------------------------
 class Session : public std::enable_shared_from_this<Session> {
@@ -71,11 +76,12 @@ class Session : public std::enable_shared_from_this<Session> {
 // ---------------------------------------------------------------------------
 class Room : public std::enable_shared_from_this<Room> {
  public:
-  Room(std::shared_ptr<Session> a, std::shared_ptr<Session> b, bool verbose);
+  Room(std::shared_ptr<Session> a, std::shared_ptr<Session> b, GameMode mode, bool verbose);
 
   void start();
   bool ended() const { return ended_.load(); }
   void handleMove(Session* who, int r, int c);
+  void handleScore(Session* who, int score, bool done);
   void handleChat(Session* who, const std::string& msg);
   void handleE2EPub(Session* who, const std::string& pubHex);
   void handleE2EChat(Session* who, const std::string& hexCipher);
@@ -83,14 +89,23 @@ class Room : public std::enable_shared_from_this<Room> {
 
  private:
   void beginRound(int index);
-  void broadcast(const std::string& line);
-  void sendTo(const std::shared_ptr<Session>& s, const std::string& line);
+  void handleTicTacToeOrGomokuMove(Session* who, int r, int c);
+  void handleConnect4Move(Session* who, int col);
+  void handleOthelloMove(Session* who, int r, int c);
+  void handleBattleshipMove(Session* who, int r, int c);
+
+  int othelloFlips(int r, int c, int mark, bool apply);
+  bool othelloHasLegal(int mark);
+  void sendOthelloState();
+  void initBattleshipBoards();
+
   // skip: session that does not need to receive MATCH_END (e.g., player who QUIT).
   void finishMatch(const char* reasonFor, int matchResultForA, Session* skip = nullptr);
-  void scheduleNextRound();
 
   std::mutex mtx_;
   std::shared_ptr<Session> a_, b_;
+  GameMode mode_;
+  int totalRounds_ = kRounds;
   bool verbose_;
   std::atomic<bool> ended_{false};
   int roundIdx_ = 0;
@@ -99,6 +114,14 @@ class Room : public std::enable_shared_from_this<Room> {
   Board board_;
   int scoreA_ = 0;
   int scoreB_ = 0;
+
+  int c4_[6][7]{};
+  int oth_[8][8]{};
+  int bsShips_[2][8][8]{};
+  int bsShots_[2][8][8]{};
+  int bsHits_[2]{0, 0};
+  bool duelDoneA_ = false;
+  bool duelDoneB_ = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -112,7 +135,7 @@ class Server {
   void log(const std::string& msg);
 
   // matchmaking
-  void enqueue(const std::shared_ptr<Session>& s);
+  void enqueue(const std::shared_ptr<Session>& s, GameMode mode = GameMode::TicTacToe);
   void dequeue(Session* s);
   void removeSession(Session* s);
 
@@ -123,7 +146,8 @@ class Server {
   void relayPublicMsg(Session* from, const std::string& cipherHex);
 
  private:
-  void startMatch(const std::shared_ptr<Session>& a, const std::shared_ptr<Session>& b);
+  void startMatch(const std::shared_ptr<Session>& a, const std::shared_ptr<Session>& b,
+                  GameMode mode);
   void reapRoomsLocked();
   void removePublicChatLocked(Session* s, std::vector<std::shared_ptr<Session>>& notifyPeers,
                               long& leftId, std::string& leftNick);
@@ -134,7 +158,7 @@ class Server {
   int listenFd_ = -1;
 
   std::mutex mtx_;
-  std::deque<std::weak_ptr<Session>> queue_;
+  std::map<GameMode, std::deque<std::weak_ptr<Session>>> queues_;
   std::vector<std::weak_ptr<Session>> peers_;
   std::vector<std::weak_ptr<Session>> pubChat_;
   std::vector<std::shared_ptr<class Room>> rooms_;  // owns active matches

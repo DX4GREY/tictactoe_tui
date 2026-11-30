@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -85,6 +86,26 @@ void writeAll(int fd, const std::string& data) {
 }
 
 }  // namespace
+
+GameMode parseGameMode(const std::string& name) {
+  if (name == "connect4") return GameMode::Connect4;
+  if (name == "gomoku") return GameMode::Gomoku;
+  if (name == "othello") return GameMode::Othello;
+  if (name == "battleship") return GameMode::Battleship;
+  if (name == "2048") return GameMode::Duel2048;
+  return GameMode::TicTacToe;
+}
+
+const char* gameModeName(GameMode m) {
+  switch (m) {
+    case GameMode::Connect4: return "connect4";
+    case GameMode::Gomoku: return "gomoku";
+    case GameMode::Othello: return "othello";
+    case GameMode::Battleship: return "battleship";
+    case GameMode::Duel2048: return "2048";
+    default: return "tictactoe";
+  }
+}
 
 // ===========================================================================
 // Session
@@ -233,7 +254,8 @@ void Session::handleCommand(const std::string& line) {
         return;
       }
     }
-    server_->enqueue(shared_from_this());
+    const GameMode mode = (t.size() >= 2) ? parseGameMode(t[1]) : GameMode::TicTacToe;
+    server_->enqueue(shared_from_this(), mode);
     return;
   }
   if (cmd == "CANCEL") {
@@ -252,6 +274,21 @@ void Session::handleCommand(const std::string& line) {
       return;
     }
     r->handleMove(this, std::atoi(t[1].c_str()), std::atoi(t[2].c_str()));
+    return;
+  }
+  if (cmd == "SCORE") {
+    auto r = room();
+    if (!r || r->ended()) {
+      send("ERR no active match");
+      return;
+    }
+    if (t.size() < 2) {
+      send("ERR usage: SCORE pts [done]");
+      return;
+    }
+    const int pts = std::max(0, std::atoi(t[1].c_str()));
+    const bool done = (t.size() >= 3 && std::atoi(t[2].c_str()) != 0);
+    r->handleScore(this, pts, done);
     return;
   }
   if (cmd == "CHAT") {
@@ -352,44 +389,149 @@ void Session::handleCommand(const std::string& line) {
 }
 
 // ===========================================================================
-// Room
+// Room (supports TicTacToe, Connect4, Gomoku, Othello, Battleship, 2048 Duel)
 // ===========================================================================
-Room::Room(std::shared_ptr<Session> a, std::shared_ptr<Session> b, bool verbose)
-    : a_(std::move(a)), b_(std::move(b)), verbose_(verbose) {
+Room::Room(std::shared_ptr<Session> a, std::shared_ptr<Session> b, GameMode mode, bool verbose)
+    : a_(std::move(a)), b_(std::move(b)), mode_(mode), verbose_(verbose) {
+  if (mode_ == GameMode::TicTacToe || mode_ == GameMode::Connect4) totalRounds_ = kRounds;
+  else totalRounds_ = 1;
   board_.reset(kRoundSizes[0]);
 }
 
 void Room::start() {
   a_->setRoom(shared_from_this());
   b_->setRoom(shared_from_this());
-  a_->send("MATCH_FOUND " + b_->nick() + " " + std::to_string(kRounds));
-  b_->send("MATCH_FOUND " + a_->nick() + " " + std::to_string(kRounds));
+  if (mode_ == GameMode::TicTacToe) {
+    // Keep exact legacy format for backward compatibility
+    a_->send("MATCH_FOUND " + b_->nick() + " " + std::to_string(totalRounds_));
+    b_->send("MATCH_FOUND " + a_->nick() + " " + std::to_string(totalRounds_));
+  } else {
+    const std::string g = gameModeName(mode_);
+    a_->send("MATCH_FOUND " + b_->nick() + " " + std::to_string(totalRounds_) + " " + g);
+    b_->send("MATCH_FOUND " + a_->nick() + " " + std::to_string(totalRounds_) + " " + g);
+  }
   beginRound(0);
+}
+
+void Room::initBattleshipBoards() {
+  std::memset(bsShips_, 0, sizeof(bsShips_));
+  std::memset(bsShots_, 0, sizeof(bsShots_));
+  bsHits_[0] = bsHits_[1] = 0;
+
+  std::mt19937 gen(static_cast<unsigned>(
+      std::chrono::steady_clock::now().time_since_epoch().count() ^
+      static_cast<unsigned>(a_->id() * 2654435761u)));
+  static const int kShipLens[5] = {4, 3, 3, 2, 2};  // 14 cells total
+
+  for (int p = 0; p < 2; ++p) {
+    for (int len : kShipLens) {
+      bool placed = false;
+      for (int tries = 0; tries < 200 && !placed; ++tries) {
+        const bool horiz = (gen() % 2 == 0);
+        const int r = static_cast<int>(gen() % (horiz ? 8 : (9 - len)));
+        const int c = static_cast<int>(gen() % (horiz ? (9 - len) : 8));
+        bool ok = true;
+        for (int k = 0; k < len; ++k) {
+          if (bsShips_[p][r + (horiz ? 0 : k)][c + (horiz ? k : 0)] != 0) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          for (int k = 0; k < len; ++k)
+            bsShips_[p][r + (horiz ? 0 : k)][c + (horiz ? k : 0)] = 1;
+          placed = true;
+        }
+      }
+    }
+  }
 }
 
 void Room::beginRound(int index) {
   std::lock_guard<std::mutex> lk(mtx_);
   if (ended_) return;
   roundIdx_ = index;
-  const int size = kRoundSizes[index];
-  board_.reset(size);
   starter_ = (index % 2 == 0) ? 1 : 2;
   turn_ = starter_;
 
-  const std::string body = std::to_string(index + 1) + " " + std::to_string(kRounds) + " " +
-                           std::to_string(size) + " " + std::to_string(board_.winLen());
-  a_->send("ROUND_BEGIN " + body + " 1 " + std::to_string(starter_) + " " + std::to_string(turn_));
-  b_->send("ROUND_BEGIN " + body + " 2 " + std::to_string(starter_) + " " + std::to_string(turn_));
-  if (verbose_) {
-    std::printf("[room] round %d/%d started (%dx%d), starter mark %d\n", index + 1, kRounds, size,
-                size, starter_);
-    std::fflush(stdout);
+  if (mode_ == GameMode::TicTacToe || mode_ == GameMode::Gomoku) {
+    const int size = (mode_ == GameMode::Gomoku) ? 9 : kRoundSizes[index];
+    const int winLen = (mode_ == GameMode::Gomoku) ? 5 : 0;
+    board_.reset(size, winLen);
+    const std::string body = std::to_string(index + 1) + " " + std::to_string(totalRounds_) + " " +
+                             std::to_string(size) + " " + std::to_string(board_.winLen());
+    a_->send("ROUND_BEGIN " + body + " 1 " + std::to_string(starter_) + " " + std::to_string(turn_));
+    b_->send("ROUND_BEGIN " + body + " 2 " + std::to_string(starter_) + " " + std::to_string(turn_));
+  } else if (mode_ == GameMode::Connect4) {
+    std::memset(c4_, 0, sizeof(c4_));
+    const std::string body = std::to_string(index + 1) + " " + std::to_string(totalRounds_) + " 6 7";
+    a_->send("C4_BEGIN " + body + " 1 " + std::to_string(starter_) + " " + std::to_string(turn_));
+    b_->send("C4_BEGIN " + body + " 2 " + std::to_string(starter_) + " " + std::to_string(turn_));
+  } else if (mode_ == GameMode::Othello) {
+    std::memset(oth_, 0, sizeof(oth_));
+    oth_[3][3] = 2;
+    oth_[3][4] = 1;
+    oth_[4][3] = 1;
+    oth_[4][4] = 2;
+    turn_ = 1;
+    a_->send("OTH_BEGIN 1 1");
+    b_->send("OTH_BEGIN 2 1");
+    sendOthelloState();
+  } else if (mode_ == GameMode::Battleship) {
+    initBattleshipBoards();
+    turn_ = 1;
+    auto encodeShips = [&](int p) {
+      std::string s;
+      s.reserve(64);
+      for (int r = 0; r < 8; ++r)
+        for (int c = 0; c < 8; ++c) s.push_back(bsShips_[p][r][c] ? '1' : '0');
+      return s;
+    };
+    a_->send("BS_BEGIN 1 1 " + encodeShips(0));
+    b_->send("BS_BEGIN 2 1 " + encodeShips(1));
+  } else if (mode_ == GameMode::Duel2048) {
+    scoreA_ = 0;
+    scoreB_ = 0;
+    duelDoneA_ = false;
+    duelDoneB_ = false;
+    a_->send("DUEL_BEGIN 90");
+    b_->send("DUEL_BEGIN 90");
+    auto self = shared_from_this();
+    std::thread([self]() {
+      for (int s = 0; s < 90; ++s) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (self->ended()) return;
+      }
+      std::lock_guard<std::mutex> lk2(self->mtx_);
+      if (!self->ended_) self->finishMatch("duel_timeout", -2);
+    }).detach();
   }
 }
 
 void Room::handleMove(Session* who, int r, int c) {
   std::lock_guard<std::mutex> lk(mtx_);
   if (ended_) return;
+  switch (mode_) {
+    case GameMode::TicTacToe:
+    case GameMode::Gomoku:
+      handleTicTacToeOrGomokuMove(who, r, c);
+      break;
+    case GameMode::Connect4:
+      handleConnect4Move(who, c);
+      break;
+    case GameMode::Othello:
+      handleOthelloMove(who, r, c);
+      break;
+    case GameMode::Battleship:
+      handleBattleshipMove(who, r, c);
+      break;
+    case GameMode::Duel2048:
+      who->send("ERR use SCORE in 2048 duel");
+      break;
+  }
+}
+
+void Room::handleTicTacToeOrGomokuMove(Session* who, int r, int c) {
   const int mark = (who == a_.get()) ? 1 : 2;
   if (mark != turn_) {
     who->send("ERR not your turn");
@@ -411,7 +553,6 @@ void Room::handleMove(Session* who, int r, int c) {
     return;
   }
 
-  // round finished
   const bool aWon = (w.winner == 1);
   const bool bWon = (w.winner == 2);
   if (aWon) scoreA_ += kPtsWin;
@@ -424,38 +565,252 @@ void Room::handleMove(Session* who, int r, int c) {
   std::string cells;
   if (!w.line.empty()) {
     cells = " " + std::to_string(w.line.size());
-    for (const auto& p : w.line) {
+    for (const auto& p : w.line)
       cells += " " + std::to_string(p.first) + " " + std::to_string(p.second);
-    }
   }
 
   const std::string resA = aWon ? "WIN" : (bWon ? "LOSE" : "DRAW");
   const std::string resB = bWon ? "WIN" : (aWon ? "LOSE" : "DRAW");
-  a_->send("ROUND_END " + resA + " " + std::to_string(scoreA_) + " " + std::to_string(scoreB_) +
-           cells);
-  b_->send("ROUND_END " + resB + " " + std::to_string(scoreB_) + " " + std::to_string(scoreA_) +
-           cells);
-  if (verbose_) {
-    std::printf("[room] round %d ended: %s (%d - %d)\n", roundIdx_ + 1, resA.c_str(), scoreA_,
-                scoreB_);
-    std::fflush(stdout);
-  }
+  a_->send("ROUND_END " + resA + " " + std::to_string(scoreA_) + " " + std::to_string(scoreB_) + cells);
+  b_->send("ROUND_END " + resB + " " + std::to_string(scoreB_) + " " + std::to_string(scoreA_) + cells);
 
-  if (roundIdx_ + 1 >= kRounds) {
+  if (roundIdx_ + 1 >= totalRounds_) {
     finishMatch("rounds_done", -2);
     return;
   }
-  // start next round after a short pause (outside lock)
   const int next = roundIdx_ + 1;
   auto self = shared_from_this();
   std::thread([self, next]() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2600));
-    {
-      std::lock_guard<std::mutex> lk2(self->mtx_);
-      if (self->ended_) return;
-    }
-    self->beginRound(next);
+    if (!self->ended()) self->beginRound(next);
   }).detach();
+}
+
+void Room::handleConnect4Move(Session* who, int col) {
+  const int mark = (who == a_.get()) ? 1 : 2;
+  if (mark != turn_) {
+    who->send("ERR not your turn");
+    return;
+  }
+  if (col < 0 || col >= 7) {
+    who->send("ERR invalid move");
+    return;
+  }
+  int row = -1;
+  for (int r = 5; r >= 0; --r) {
+    if (c4_[r][col] == 0) {
+      row = r;
+      break;
+    }
+  }
+  if (row < 0) {
+    who->send("ERR column full");
+    return;
+  }
+  c4_[row][col] = mark;
+  const std::string mv =
+      "MOVE " + std::to_string(row) + " " + std::to_string(col) + " " + std::to_string(mark);
+  a_->send(mv);
+  b_->send(mv);
+
+  // Check 4-in-a-row
+  static const int D[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
+  std::vector<std::pair<int, int>> winLine;
+  for (const auto& d : D) {
+    std::vector<std::pair<int, int>> pts;
+    int rr = row, cc = col;
+    while (rr >= 0 && rr < 6 && cc >= 0 && cc < 7 && c4_[rr][cc] == mark) {
+      rr -= d[0];
+      cc -= d[1];
+    }
+    rr += d[0];
+    cc += d[1];
+    while (rr >= 0 && rr < 6 && cc >= 0 && cc < 7 && c4_[rr][cc] == mark) {
+      pts.emplace_back(rr, cc);
+      rr += d[0];
+      cc += d[1];
+    }
+    if (pts.size() >= 4) {
+      winLine = pts;
+      break;
+    }
+  }
+
+  bool full = true;
+  for (int c = 0; c < 7; ++c)
+    if (c4_[0][c] == 0) full = false;
+
+  if (winLine.empty() && !full) {
+    turn_ = (mark == 1) ? 2 : 1;
+    return;
+  }
+
+  const bool aWon = (!winLine.empty() && mark == 1);
+  const bool bWon = (!winLine.empty() && mark == 2);
+  if (aWon) scoreA_ += kPtsWin;
+  else if (bWon) scoreB_ += kPtsWin;
+  else {
+    scoreA_ += kPtsDraw;
+    scoreB_ += kPtsDraw;
+  }
+
+  std::string cells;
+  if (!winLine.empty()) {
+    cells = " " + std::to_string(winLine.size());
+    for (const auto& p : winLine)
+      cells += " " + std::to_string(p.first) + " " + std::to_string(p.second);
+  }
+  const std::string resA = aWon ? "WIN" : (bWon ? "LOSE" : "DRAW");
+  const std::string resB = bWon ? "WIN" : (aWon ? "LOSE" : "DRAW");
+  a_->send("ROUND_END " + resA + " " + std::to_string(scoreA_) + " " + std::to_string(scoreB_) + cells);
+  b_->send("ROUND_END " + resB + " " + std::to_string(scoreB_) + " " + std::to_string(scoreA_) + cells);
+
+  if (roundIdx_ + 1 >= totalRounds_) {
+    finishMatch("rounds_done", -2);
+    return;
+  }
+  const int next = roundIdx_ + 1;
+  auto self = shared_from_this();
+  std::thread([self, next]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2600));
+    if (!self->ended()) self->beginRound(next);
+  }).detach();
+}
+
+int Room::othelloFlips(int r, int c, int mark, bool apply) {
+  if (r < 0 || r >= 8 || c < 0 || c >= 8 || oth_[r][c] != 0) return 0;
+  const int opp = (mark == 1) ? 2 : 1;
+  static const int D[8][2] = {{-1,-1},{-1,0},{-1,1},{0,-1},{0,1},{1,-1},{1,0},{1,1}};
+  int total = 0;
+  for (const auto& d : D) {
+    int rr = r + d[0], cc = c + d[1];
+    int cnt = 0;
+    while (rr >= 0 && rr < 8 && cc >= 0 && cc < 8 && oth_[rr][cc] == opp) {
+      rr += d[0];
+      cc += d[1];
+      ++cnt;
+    }
+    if (cnt > 0 && rr >= 0 && rr < 8 && cc >= 0 && cc < 8 && oth_[rr][cc] == mark) {
+      total += cnt;
+      if (apply) {
+        int fr = r + d[0], fc = c + d[1];
+        for (int k = 0; k < cnt; ++k) {
+          oth_[fr][fc] = mark;
+          fr += d[0];
+          fc += d[1];
+        }
+      }
+    }
+  }
+  if (apply && total > 0) oth_[r][c] = mark;
+  return total;
+}
+
+bool Room::othelloHasLegal(int mark) {
+  for (int r = 0; r < 8; ++r)
+    for (int c = 0; c < 8; ++c)
+      if (othelloFlips(r, c, mark, false) > 0) return true;
+  return false;
+}
+
+void Room::sendOthelloState() {
+  std::string grid;
+  grid.reserve(64);
+  int s1 = 0, s2 = 0;
+  for (int r = 0; r < 8; ++r) {
+    for (int c = 0; c < 8; ++c) {
+      grid.push_back(static_cast<char>('0' + oth_[r][c]));
+      if (oth_[r][c] == 1) ++s1;
+      else if (oth_[r][c] == 2) ++s2;
+    }
+  }
+  scoreA_ = s1;
+  scoreB_ = s2;
+  const std::string line = "OTH_STATE " + grid + " " + std::to_string(s1) + " " +
+                           std::to_string(s2) + " " + std::to_string(turn_);
+  a_->send(line);
+  b_->send(line);
+}
+
+void Room::handleOthelloMove(Session* who, int r, int c) {
+  const int mark = (who == a_.get()) ? 1 : 2;
+  if (mark != turn_) {
+    who->send("ERR not your turn");
+    return;
+  }
+  if (othelloFlips(r, c, mark, true) <= 0) {
+    who->send("ERR invalid othello move");
+    return;
+  }
+  const int opp = (mark == 1) ? 2 : 1;
+  if (othelloHasLegal(opp)) {
+    turn_ = opp;
+    sendOthelloState();
+  } else if (othelloHasLegal(mark)) {
+    // Opponent has no legal moves -> auto-pass back to current player
+    turn_ = mark;
+    sendOthelloState();
+  } else {
+    turn_ = 0;
+    sendOthelloState();
+    finishMatch("othello_done", -2);
+  }
+}
+
+void Room::handleBattleshipMove(Session* who, int r, int c) {
+  const int mark = (who == a_.get()) ? 1 : 2;
+  if (mark != turn_) {
+    who->send("ERR not your turn");
+    return;
+  }
+  if (r < 0 || r >= 8 || c < 0 || c >= 8) {
+    who->send("ERR invalid move");
+    return;
+  }
+  const int idx = (mark == 1) ? 0 : 1;
+  const int def = 1 - idx;
+  if (bsShots_[idx][r][c] != 0) {
+    who->send("ERR already fired there");
+    return;
+  }
+  const bool hit = (bsShips_[def][r][c] != 0);
+  bsShots_[idx][r][c] = hit ? 2 : 1;
+  if (hit) ++bsHits_[idx];
+
+  scoreA_ = bsHits_[0];
+  scoreB_ = bsHits_[1];
+  const bool won = (bsHits_[idx] >= 14);
+  const int nextTurn = won ? 0 : (mark == 1 ? 2 : 1);
+  turn_ = nextTurn;
+
+  const std::string res = hit ? "HIT" : "MISS";
+  a_->send("BS_SHOT " + std::to_string(mark) + " " + std::to_string(r) + " " + std::to_string(c) +
+           " " + res + " " + std::to_string(bsHits_[0]) + " " + std::to_string(bsHits_[1]) + " " +
+           std::to_string(nextTurn));
+  b_->send("BS_SHOT " + std::to_string(mark) + " " + std::to_string(r) + " " + std::to_string(c) +
+           " " + res + " " + std::to_string(bsHits_[1]) + " " + std::to_string(bsHits_[0]) + " " +
+           std::to_string(nextTurn));
+
+  if (won) {
+    finishMatch("battleship_sunk", mark == 1 ? 1 : -1);
+  }
+}
+
+void Room::handleScore(Session* who, int score, bool done) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (ended_ || mode_ != GameMode::Duel2048) return;
+  if (who == a_.get()) {
+    scoreA_ = std::max(scoreA_, score);
+    if (done) duelDoneA_ = true;
+    b_->send("OPP_SCORE " + std::to_string(scoreA_));
+  } else {
+    scoreB_ = std::max(scoreB_, score);
+    if (done) duelDoneB_ = true;
+    a_->send("OPP_SCORE " + std::to_string(scoreB_));
+  }
+  if (duelDoneA_ && duelDoneB_) {
+    finishMatch("duel_done", -2);
+  }
 }
 
 void Room::finishMatch(const char* /*reason*/, int forced, Session* skip) {
@@ -524,9 +879,11 @@ void Room::handleLeave(Session* who, const char* reason) {
     std::fflush(stdout);
   }
   // remaining rounds (including current) are awarded as walkover to opponent
-  const int remaining = kRounds - roundIdx_;
-  if (aLeft) scoreB_ += kPtsWin * remaining;
-  else scoreA_ += kPtsWin * remaining;
+  if (mode_ == GameMode::TicTacToe || mode_ == GameMode::Connect4) {
+    const int remaining = std::max(1, totalRounds_ - roundIdx_);
+    if (aLeft) scoreB_ += kPtsWin * remaining;
+    else scoreA_ += kPtsWin * remaining;
+  }
 
   other->send("OPP_LEFT");
   finishMatch("forfeit", aLeft ? -1 : 1, who);
@@ -551,60 +908,61 @@ void Server::log(const std::string& msg) {
   std::fflush(stdout);
 }
 
-void Server::enqueue(const std::shared_ptr<Session>& s) {
+void Server::enqueue(const std::shared_ptr<Session>& s, GameMode mode) {
   std::pair<std::shared_ptr<Session>, std::shared_ptr<Session>> startNow;
   {
-  std::lock_guard<std::mutex> lk(mtx_);
-  if (s->inQueue()) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (s->inQueue()) return;
+    auto& q = queues_[mode];
 
-  // drop dead or cancelled entries
-  while (!queue_.empty()) {
-    auto front = queue_.front().lock();
-    if (!front || !front->alive() || !front->inQueue()) {
-      queue_.pop_front();
-      continue;
+    // drop dead or cancelled entries
+    while (!q.empty()) {
+      auto front = q.front().lock();
+      if (!front || !front->alive() || !front->inQueue()) {
+        q.pop_front();
+        continue;
+      }
+      break;
     }
-    break;
-  }
 
-  if (!queue_.empty()) {
-    auto other = queue_.front().lock();
-    queue_.pop_front();
-    if (other && other->alive() && other->id() != s->id()) {
-      other->setInQueue(false);
-      s->setInQueue(false);
-      startNow.first = other;
-      startNow.second = s;
+    if (!q.empty()) {
+      auto other = q.front().lock();
+      q.pop_front();
+      if (other && other->alive() && other->id() != s->id()) {
+        other->setInQueue(false);
+        s->setInQueue(false);
+        startNow.first = other;
+        startNow.second = s;
+      }
+    }
+
+    peers_.push_back(s);
+
+    if (!startNow.first) {
+      s->setInQueue(true);
+      q.push_back(s);
+      log("#" + std::to_string(s->id()) + " (" + s->nick() + ") joined queue [" +
+          gameModeName(mode) + "]");
+    } else {
+      log("#" + std::to_string(s->id()) + " (" + s->nick() + ") matched immediately [" +
+          gameModeName(mode) + "]");
     }
   }
 
-  peers_.push_back(s);
-
-  // If already paired with an opponent, don't enqueue —
-  // the player will immediately receive MATCH_FOUND.
-  // Note: queueing sends no notification to the waiting player;
-  // the "Searching for opponent..." phase is managed client-side so
-  // socket message ordering stays clean (MATCH_FOUND is always first).
-  if (!startNow.first) {
-    s->setInQueue(true);
-    queue_.push_back(s);
-    log("#" + std::to_string(s->id()) + " (" + s->nick() + ") joined queue");
-  } else {
-    log("#" + std::to_string(s->id()) + " (" + s->nick() + ") matched immediately");
-  }
-  }  // release mtx_ before startMatch (avoid server->room lock ordering)
-
-  if (startNow.first) startMatch(startNow.first, startNow.second);
+  if (startNow.first) startMatch(startNow.first, startNow.second, mode);
 }
 
 void Server::dequeue(Session* s) {
   std::lock_guard<std::mutex> lk(mtx_);
   s->setInQueue(false);
-  for (auto it = queue_.begin(); it != queue_.end(); ++it) {
-    auto p = it->lock();
-    if (!p || p.get() == s) {
-      queue_.erase(it);
-      break;
+  for (auto& kv : queues_) {
+    auto& q = kv.second;
+    for (auto it = q.begin(); it != q.end(); ++it) {
+      auto p = it->lock();
+      if (!p || p.get() == s) {
+        q.erase(it);
+        break;
+      }
     }
   }
 }
@@ -709,11 +1067,14 @@ void Server::removeSession(Session* s) {
     reapRoomsLocked();
     s->setInQueue(false);
     removePublicChatLocked(s, notifyPub, leftId, leftNick);
-    for (auto it = queue_.begin(); it != queue_.end(); ++it) {
-      auto p = it->lock();
-      if (!p || p.get() == s) {
-        queue_.erase(it);
-        break;
+    for (auto& kv : queues_) {
+      auto& q = kv.second;
+      for (auto it = q.begin(); it != q.end(); ++it) {
+        auto p = it->lock();
+        if (!p || p.get() == s) {
+          q.erase(it);
+          break;
+        }
       }
     }
     peers_.erase(std::remove_if(peers_.begin(), peers_.end(),
@@ -729,15 +1090,16 @@ void Server::removeSession(Session* s) {
   }
 }
 
-void Server::startMatch(const std::shared_ptr<Session>& a, const std::shared_ptr<Session>& b) {
-  auto room = std::make_shared<Room>(a, b, verbose_);
+void Server::startMatch(const std::shared_ptr<Session>& a, const std::shared_ptr<Session>& b,
+                        GameMode mode) {
+  auto room = std::make_shared<Room>(a, b, mode, verbose_);
   {
     std::lock_guard<std::mutex> lk(mtx_);
     reapRoomsLocked();
     rooms_.push_back(room);  // server owns room (Session only holds weak_ptr)
   }
-  log("match: " + a->nick() + " (#" + std::to_string(a->id()) + ") vs " + b->nick() +
-      " (#" + std::to_string(b->id()) + ")");
+  log(std::string("match [") + gameModeName(mode) + "]: " + a->nick() + " (#" +
+      std::to_string(a->id()) + ") vs " + b->nick() + " (#" + std::to_string(b->id()) + ")");
   room->start();
 }
 

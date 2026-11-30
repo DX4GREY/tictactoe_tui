@@ -16,7 +16,7 @@ class Board {
   Board() { reset(3); }
   explicit Board(int n) { reset(n); }
 
-  void reset(int n);
+  void reset(int n, int customWinLen = 0);
 
   int size() const { return size_; }
   int winLen() const { return winLen_; }
