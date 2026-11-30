@@ -18,6 +18,7 @@ A lightweight Tic-Tac-Toe game for the terminal written in C++17. It includes a 
 - **End-to-End Encrypted Communications & Anti-Tamper Local Storage**:
   - **Transport Security (Client <-> Server)**: Ephemeral X25519 ECDH key delivery + HKDF-SHA256 directional keys + ViChaos v3 AES-256-GCM AEAD with monotonic 64-bit sequence AAD (prevents eavesdropping, tampering, replay, and plaintext downgrade).
   - **End-to-End In-Game Chat (Player <-> Player)**: Independent match-ephemeral X25519 key exchange (`E2E_PUB` / `E2E_CHAT`) relayed through the server so even the server cannot read or alter chat messages.
+  - **Encrypted Public Chat (Zero Server Storage)**: Global lobby chat accessible from the Main Menu using ephemeral X25519 pairwise Sender Key delivery (`PUB_JOIN` / `PUB_KEY`) and ViChaos v3 AES-256-GCM (`PUB_MSG`). Messages are relayed strictly in real time and are never stored or logged on the server.
   - **Encrypted Local Config (`config.dat`)**: Local settings and W/D/L statistics are encrypted on disk with ViChaos v3 (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`), automatically rejecting tampered files.
 - **Custom Flicker-Free TUI Engine**: Alternate screen buffer, 256-color palette, per-row diff rendering, synchronized terminal output (`DEC 2026`), UTF-8 glyph width handling, and automatic terminal resize detection (`SIGWINCH`).
 - **Single Player Mode**:
@@ -222,6 +223,10 @@ Communication between client and server uses a newline-delimited (`\n`) protocol
 | `MOVE <r> <c>` | Submit a move at 0-indexed row `r` and column `c`. |
 | `E2E_PUB <pub_hex_64>` | Publish match-ephemeral X25519 public key to opponent for P2P E2E chat. |
 | `E2E_CHAT <cipher_hex>` | Relay ViChaos AES-256-GCM encrypted chat payload to opponent. |
+| `PUB_JOIN <pub_hex_64>` | Join the stateless E2E public chat lobby with an ephemeral X25519 public key. |
+| `PUB_KEY <target_id> <enc_key_hex>` | Deliver an encrypted ephemeral Sender Key to a specific public chat peer. |
+| `PUB_MSG <cipher_hex>` | Relay a ViChaos AES-256-GCM encrypted public chat message (never stored on server). |
+| `PUB_LEAVE` | Leave the public chat lobby. Server responds with `PUB_LEFT_OK`. |
 | `CHAT <message>` | Send a room chat message (max 120 printable chars). |
 | `LEAVE` | Leave queue or active match cleanly. Server responds with `BYE`. |
 | `QUIT` | Forfeit active match (if any) and close session. Server responds with `BYE`. |
@@ -238,6 +243,11 @@ Communication between client and server uses a newline-delimited (`\n`) protocol
 | `MOVE <r> <c> <mark>` | Authoritative move broadcast to both players. |
 | `E2E_PUB <opp_pub_hex_64>` | Relayed opponent X25519 public key for P2P E2E chat. |
 | `E2E_CHAT <sender> <cipher_hex>` | Relayed end-to-end encrypted chat payload from opponent. |
+| `PUB_JOINED <online_count>` | Confirmation of joining public chat with current active peer count. |
+| `PUB_PEER <id> <nick> <pub_hex_64>` | Notification of an active or newly joined public chat peer's X25519 public key. |
+| `PUB_KEY <sender_id> <enc_key_hex>` | Relayed encrypted Sender Key from a public chat peer. |
+| `PUB_MSG <sender_id> <nick> <cipher_hex>` | Relayed E2E encrypted public chat message. |
+| `PUB_LEFT <id> <nick>` | Notification that a peer left the public chat lobby. |
 | `CHAT <sender> <message>` | Room chat message broadcast to both players. |
 | `ROUND_END <WIN\|LOSE\|DRAW> <your_score> <opp_score> [count r1 c1 ...]` | Round result, updated scores, and optional winning line coordinates. |
 | `MATCH_END <WIN\|LOSE\|DRAW> <your_score> <opp_score>` | Final match outcome and scores. |

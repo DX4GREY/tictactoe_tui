@@ -184,6 +184,7 @@ int App::run() {
   }
 
   online_.net.close();
+  pubChatLeave();
   scr_.shutdown();
   saveConfig(cfg_);
   return 0;
@@ -194,6 +195,8 @@ void App::tick() {
     if (single_.botThinking && nowMs() >= single_.botAt) doBotMove();
   } else if (screen_ == ScreenId::Online) {
     onlineTick();
+  } else if (screen_ == ScreenId::PublicChat) {
+    pubChatTick();
   }
 }
 
@@ -209,6 +212,7 @@ void App::draw() {
     case ScreenId::Setup: drawSetup(); break;
     case ScreenId::SingleGame: drawSingle(); break;
     case ScreenId::Online: drawOnline(); break;
+    case ScreenId::PublicChat: drawPublicChat(); break;
     case ScreenId::Help: drawHelp(); break;
     case ScreenId::Settings: drawSettings(); break;
   }
@@ -227,6 +231,7 @@ void App::drawTooSmall() {
 void App::handleKey(int key) {
   if (key == tui::KEY_CTRL_C) {
     if (screen_ == ScreenId::Online && online_.net.connected()) onlineLeave(true);
+    if (screen_ == ScreenId::PublicChat && pubChat_.net.connected()) pubChatLeave();
     quit_ = true;
     return;
   }
@@ -235,6 +240,7 @@ void App::handleKey(int key) {
     case ScreenId::Setup: keySetup(key); break;
     case ScreenId::SingleGame: keySingle(key); break;
     case ScreenId::Online: keyOnline(key); break;
+    case ScreenId::PublicChat: keyPublicChat(key); break;
     case ScreenId::Help: keyHelp(key); break;
     case ScreenId::Settings: keySettings(key); break;
   }
@@ -251,6 +257,7 @@ struct MenuItem {
 const MenuItem kMenu[] = {
     {"Play vs Bot", "Single player \u00b7 4 difficulty levels \u00b7 custom board size"},
     {"Play Online", "Find an opponent on server \u00b7 3 rounds, varying sizes"},
+    {"Public Chat", "End-to-end encrypted lobby chat \u00b7 zero server storage"},
     {"How to Play", "Game rules and controls"},
     {"Settings", "Nickname, server address, statistics"},
     {"Quit", "Exit the game"},
@@ -264,7 +271,7 @@ void App::drawMainMenu() {
   ui::titleBar(scr_, "TICTACTOE TUI", cfg_.nick + "  \u00b7  " + stats);
 
   const int W = std::max(44, std::min(scr_.cols() - 6, 62));
-  const int H = 18;
+  const int H = 20;
   const int x = centerX(W);
   const int y = std::max(2, (scr_.rows() - H) / 2);
   ui::panel(scr_, x, y, W, H);
@@ -285,7 +292,7 @@ void App::drawMainMenu() {
              tui::Style(sel ? theme::TEXT : theme::TEXT_SOFT, bg).B());
   }
 
-  scr_.textCentered(x + 1, y + H - 3, W - 2, kMenu[menuSel_].desc,
+  scr_.textCentered(x + 1, y + H - 2, W - 2, kMenu[menuSel_].desc,
                     tui::Style(theme::MUTED, theme::BG_PANEL));
   ui::footer(scr_, {{"\u2191\u2193", "select"}, {"Enter", "confirm"},
                     {"Ctrl-C", "quit"}});
@@ -306,10 +313,14 @@ void App::keyMainMenu(int key) {
         screen_ = ScreenId::Online;
         break;
       case 2:
+        pubChatBeginConnect();
+        screen_ = ScreenId::PublicChat;
+        break;
+      case 3:
         helpScroll_ = 0;
         screen_ = ScreenId::Help;
         break;
-      case 3:
+      case 4:
         settingSel_ = 0;
         editField_ = -1;
         screen_ = ScreenId::Settings;
@@ -1214,6 +1225,348 @@ void App::drawOnline() {
     ui::footer(scr_, {{"\u2190\u2191\u2193\u2192", "move"}, {"Enter", "place"},
                       {"T", "chat"}, {"Esc", "leave"}});
   }
+}
+
+// ---------------------------------------------------------------------------
+// PUBLIC CHAT (E2E Sender Keys, zero server storage)
+// ---------------------------------------------------------------------------
+void App::pubChatLeave() {
+  if (pubChat_.net.connected()) {
+    if (pubChat_.net.encrypted()) pubChat_.net.sendLine("PUB_LEAVE");
+    pubChat_.net.close();
+  }
+  pubChat_.kex.reset();
+  vichaos_secure_zeroize(pubChat_.mySenderKey.data(), pubChat_.mySenderKey.size());
+  for (auto& kv : pubChat_.peers) {
+    vichaos_secure_zeroize(kv.second.senderKey.data(), kv.second.senderKey.size());
+  }
+  pubChat_.peers.clear();
+  pubChat_.messages.clear();
+  pubChat_.input.clear();
+  pubChat_.err.clear();
+  pubChat_.onlineCount = 1;
+  pubChat_.joined = false;
+  pubChat_.phase = PublicChatState::Idle;
+}
+
+void App::pubChatBeginConnect() {
+  pubChatLeave();
+  pubChat_.phase = PublicChatState::Connecting;
+  pubChat_.connectStart = nowMs();
+
+  if (!pubChat_.kex.generate() ||
+      !sec::randomBytes(pubChat_.mySenderKey.data(), pubChat_.mySenderKey.size())) {
+    pubChat_.phase = PublicChatState::Failed;
+    pubChat_.err = "Failed to initialize E2E encryption keys.";
+    return;
+  }
+
+  std::string err;
+  if (!pubChat_.net.connectTo(net::resolveHost(cfg_.host), cfg_.port, err)) {
+    pubChat_.phase = PublicChatState::Failed;
+    pubChat_.err = err;
+    return;
+  }
+  if (!pubChat_.net.beginHandshake()) {
+    pubChat_.phase = PublicChatState::Failed;
+    pubChat_.err = "Key exchange initialization failed.";
+    pubChat_.net.close();
+    return;
+  }
+  pubChat_.lastPing = nowMs();
+}
+
+void App::pubChatTick() {
+  if (pubChat_.phase == PublicChatState::Idle) return;
+  for (const std::string& line : pubChat_.net.readLines()) pubChatHandleLine(line);
+  if (pubChat_.net.peerClosed() && pubChat_.phase != PublicChatState::Failed &&
+      pubChat_.phase != PublicChatState::Idle) {
+    pubChat_.phase = PublicChatState::Failed;
+    pubChat_.err = pubChat_.net.authFailed() ? "Encryption authentication failed."
+                                             : "Disconnected from server.";
+  }
+  if (pubChat_.net.connected() && pubChat_.net.encrypted() && nowMs() - pubChat_.lastPing > 15000) {
+    pubChat_.net.sendLine("PING");
+    pubChat_.lastPing = nowMs();
+  }
+}
+
+void App::pubChatHandleLine(const std::string& line) {
+  const auto t = net::splitWs(line);
+  if (t.empty()) return;
+  const std::string& cmd = t[0];
+
+  if (cmd == "__SECURE_READY__") {
+    pubChat_.net.sendLine("HELLO " + cfg_.nick);
+    return;
+  }
+  if (cmd == "HELLO_OK") {
+    pubChat_.net.sendLine("PUB_JOIN " + pubChat_.kex.publicKeyHex());
+    return;
+  }
+  if (cmd == "PUB_JOINED" && t.size() >= 2) {
+    pubChat_.onlineCount = std::max(1, std::atoi(t[1].c_str()));
+    pubChat_.joined = true;
+    pubChat_.phase = PublicChatState::Active;
+    pubChat_.messages.push_back(
+        {"", "Connected (X25519 + ViChaos v3 E2E · zero server storage)", false, true});
+    return;
+  }
+  if (cmd == "PUB_PEER" && t.size() >= 4) {
+    const long id = std::atol(t[1].c_str());
+    const std::string& nick = t[2];
+    const std::string& pubHex = t[3];
+    const bool isNew = (pubChat_.peers.find(id) == pubChat_.peers.end());
+    auto& peer = pubChat_.peers[id];
+    peer.nick = nick;
+    peer.pubHex = pubHex;
+
+    // Derive pairwise X25519 key and deliver our ephemeral Sender Key to this peer
+    std::array<uint8_t, sec::kKeyLen> pairKey{};
+    if (pubChat_.kex.derivePeerKey(pubHex, pairKey)) {
+      const std::string keyHex =
+          sec::toHex(pubChat_.mySenderKey.data(), pubChat_.mySenderKey.size());
+      std::string encKeyHex;
+      if (sec::encryptWithKey(pairKey, "pub-key", keyHex, encKeyHex)) {
+        pubChat_.net.sendLine("PUB_KEY " + std::to_string(id) + " " + encKeyHex);
+      }
+      vichaos_secure_zeroize(pairKey.data(), pairKey.size());
+    }
+    pubChat_.onlineCount = static_cast<int>(pubChat_.peers.size()) + 1;
+    if (isNew && pubChat_.joined) {
+      pubChat_.messages.push_back({"", nick + " joined the chat", false, true});
+      while (pubChat_.messages.size() > 80) pubChat_.messages.pop_front();
+    }
+    return;
+  }
+  if (cmd == "PUB_KEY" && t.size() >= 3) {
+    const long id = std::atol(t[1].c_str());
+    auto it = pubChat_.peers.find(id);
+    if (it == pubChat_.peers.end()) return;
+    std::array<uint8_t, sec::kKeyLen> pairKey{};
+    if (pubChat_.kex.derivePeerKey(it->second.pubHex, pairKey)) {
+      std::string keyHex;
+      std::vector<uint8_t> raw;
+      if (sec::decryptWithKey(pairKey, "pub-key", t[2], keyHex) &&
+          sec::fromHex(keyHex, raw) && raw.size() == sec::kKeyLen) {
+        std::memcpy(it->second.senderKey.data(), raw.data(), sec::kKeyLen);
+        it->second.hasKey = true;
+      }
+      if (!raw.empty()) vichaos_secure_zeroize(raw.data(), raw.size());
+      vichaos_secure_zeroize(pairKey.data(), pairKey.size());
+    }
+    return;
+  }
+  if (cmd == "PUB_MSG" && t.size() >= 4) {
+    const long id = std::atol(t[1].c_str());
+    const std::string& nick = t[2];
+    auto it = pubChat_.peers.find(id);
+    if (it == pubChat_.peers.end() || !it->second.hasKey) return;
+    std::string plain;
+    if (sec::decryptWithKey(it->second.senderKey, "pub-msg", t[3], plain) && !plain.empty()) {
+      pubChat_.messages.push_back({nick, plain, false, false});
+      while (pubChat_.messages.size() > 80) pubChat_.messages.pop_front();
+    }
+    return;
+  }
+  if (cmd == "PUB_LEFT" && t.size() >= 3) {
+    const long id = std::atol(t[1].c_str());
+    const std::string& nick = t[2];
+    auto it = pubChat_.peers.find(id);
+    if (it != pubChat_.peers.end()) {
+      vichaos_secure_zeroize(it->second.senderKey.data(), it->second.senderKey.size());
+      pubChat_.peers.erase(it);
+    }
+    pubChat_.onlineCount = static_cast<int>(pubChat_.peers.size()) + 1;
+    pubChat_.messages.push_back({"", nick + " left the chat", false, true});
+    while (pubChat_.messages.size() > 80) pubChat_.messages.pop_front();
+    return;
+  }
+  if (cmd == "ERR") {
+    std::string msg;
+    for (size_t i = 1; i < t.size(); ++i) {
+      if (i > 1) msg += ' ';
+      msg += t[i];
+    }
+    if (pubChat_.phase == PublicChatState::Connecting) {
+      pubChat_.phase = PublicChatState::Failed;
+      pubChat_.err = msg;
+    } else {
+      pubChat_.messages.push_back({"", "Server: " + msg, false, true});
+    }
+  }
+}
+
+void App::pubChatSend(const std::string& text) {
+  if (pubChat_.phase != PublicChatState::Active || !pubChat_.net.connected()) return;
+  size_t s = 0;
+  while (s < text.size() && text[s] == ' ') ++s;
+  size_t e = text.size();
+  while (e > s && text[e - 1] == ' ') --e;
+  if (e <= s) return;
+  const std::string clean = text.substr(s, e - s);
+
+  std::string cipherHex;
+  if (sec::encryptWithKey(pubChat_.mySenderKey, "pub-msg", clean, cipherHex)) {
+    pubChat_.net.sendLine("PUB_MSG " + cipherHex);
+    pubChat_.messages.push_back({cfg_.nick, clean, true, false});
+    while (pubChat_.messages.size() > 80) pubChat_.messages.pop_front();
+  }
+}
+
+void App::keyPublicChat(int key) {
+  if (pubChat_.phase == PublicChatState::Failed) {
+    if (key == tui::KEY_ESC || key == tui::KEY_ENTER) {
+      pubChatLeave();
+      screen_ = ScreenId::MainMenu;
+    }
+    return;
+  }
+  if (key == tui::KEY_ESC) {
+    pubChatLeave();
+    screen_ = ScreenId::MainMenu;
+    return;
+  }
+  if (pubChat_.phase != PublicChatState::Active) return;
+
+  if (key == tui::KEY_ENTER) {
+    if (!pubChat_.input.empty()) pubChatSend(pubChat_.input);
+    pubChat_.input.clear();
+    return;
+  }
+  if (key == tui::KEY_BACKSPACE) {
+    if (!pubChat_.input.empty()) {
+      size_t cut = pubChat_.input.size() - 1;
+      while (cut > 0 && (static_cast<unsigned char>(pubChat_.input[cut]) & 0xC0) == 0x80) --cut;
+      pubChat_.input.erase(cut);
+    }
+    return;
+  }
+  if (key >= 32 && key < 127 && pubChat_.input.size() < 120) {
+    pubChat_.input += static_cast<char>(key);
+    return;
+  }
+  if (key >= 0x80 && key <= 0x10FFFF && pubChat_.input.size() < 120) {
+    const int cp = key;
+    if (cp < 0x800) {
+      pubChat_.input += static_cast<char>(0xC0 | (cp >> 6));
+      pubChat_.input += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+      pubChat_.input += static_cast<char>(0xE0 | (cp >> 12));
+      pubChat_.input += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      pubChat_.input += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+  }
+}
+
+void App::drawPublicChat() {
+  const std::string hostLabel = net::displayHost(cfg_.host);
+  const std::string right =
+      pubChat_.phase == PublicChatState::Active
+          ? "E2E \u00b7 " + std::to_string(pubChat_.onlineCount) + " online \u00b7 ephemeral"
+          : "public chat";
+  ui::titleBar(scr_, "TICTACTOE TUI \u00b7 Public Chat", right);
+
+  if (pubChat_.phase == PublicChatState::Connecting || pubChat_.phase == PublicChatState::Failed) {
+    const int W = std::max(44, std::min(scr_.cols() - 6, 56));
+    const int H = 10;
+    const int x = centerX(W);
+    const int y = std::max(2, (scr_.rows() - H) / 2);
+    ui::panel(scr_, x, y, W, H,
+              pubChat_.phase == PublicChatState::Failed ? " FAILED " : " PUBLIC CHAT ");
+    if (pubChat_.phase == PublicChatState::Failed) {
+      scr_.textCentered(x + 1, y + 3, W - 2, "Unable to connect / session ended",
+                        tui::Style(theme::BAD, theme::BG_PANEL).B());
+      scr_.textCentered(x + 1, y + 5, W - 2, pubChat_.err,
+                        tui::Style(theme::TEXT_SOFT, theme::BG_PANEL));
+      scr_.textCentered(x + 1, y + 6, W - 2, hostLabel + ":" + std::to_string(cfg_.port),
+                        tui::Style(theme::MUTED, theme::BG_PANEL));
+      ui::footer(scr_, {{"Esc", "back"}});
+      return;
+    }
+    const std::string dots(static_cast<size_t>((frames_ / 6) % 4), '.');
+    scr_.textCentered(x + 1, y + 3, W - 2, spin(frames_) + "  Establishing E2E channel" + dots,
+                      tui::Style(theme::ACCENT, theme::BG_PANEL).B());
+    scr_.textCentered(x + 1, y + 5, W - 2,
+                      hostLabel + ":" + std::to_string(cfg_.port) + "  \u00b7  " + cfg_.nick,
+                      tui::Style(theme::TEXT_SOFT, theme::BG_PANEL));
+    scr_.textCentered(x + 1, y + 7, W - 2, "Messages are encrypted and never stored on server",
+                      tui::Style(theme::FAINT, theme::BG_PANEL));
+    ui::footer(scr_, {{"Esc", "cancel"}});
+    return;
+  }
+
+  const int W = std::max(44, std::min(scr_.cols() - 4, 78));
+  const int H = std::max(10, scr_.rows() - 4);
+  const int x = centerX(W);
+  const int y = 2;
+  ui::panel(scr_, x, y, W, H, " PUBLIC CHAT \u00b7 E2E ");
+
+  const int innerW = W - 4;
+  const int msgRows = H - 4;
+
+  struct Line {
+    std::string prefix;
+    std::string body;
+    bool self = false;
+    bool system = false;
+  };
+  std::vector<Line> lines;
+  for (const auto& m : pubChat_.messages) {
+    if (m.system) {
+      lines.push_back({"", "\u00b7 " + m.text, false, true});
+      continue;
+    }
+    const std::string tag = m.sender + ": ";
+    const int tagW = tui::textWidth(tag);
+    std::string rem = m.text;
+    bool first = true;
+    while (!rem.empty() || first) {
+      const int avail = first ? std::max(6, innerW - tagW) : innerW;
+      size_t take = rem.size();
+      if (static_cast<int>(take) > avail) {
+        take = static_cast<size_t>(avail);
+        while (take > 0 && (static_cast<unsigned char>(rem[take]) & 0xC0) == 0x80) --take;
+        if (take == 0) take = std::min<size_t>(rem.size(), static_cast<size_t>(avail));
+      }
+      lines.push_back({first ? tag : "", rem.substr(0, take), m.self, false});
+      rem.erase(0, take);
+      first = false;
+    }
+  }
+
+  const int total = static_cast<int>(lines.size());
+  const int start = std::max(0, total - msgRows);
+  for (int i = start; i < total; ++i) {
+    const int ry = y + 1 + (i - start);
+    const auto& ln = lines[static_cast<size_t>(i)];
+    if (ln.system) {
+      scr_.put(x + 2, ry, ln.body, tui::Style(theme::MUTED, theme::BG_PANEL).I());
+      continue;
+    }
+    int cx = x + 2;
+    if (!ln.prefix.empty()) {
+      const int pcol = ln.self ? theme::ACCENT : theme::ACCENT2;
+      scr_.put(cx, ry, ln.prefix, tui::Style(pcol, theme::BG_PANEL).B());
+      cx += tui::textWidth(ln.prefix);
+    }
+    scr_.put(cx, ry, ln.body, tui::Style(theme::TEXT_SOFT, theme::BG_PANEL));
+  }
+
+  // Input line
+  scr_.hline(x + 1, y + H - 3, W - 2, tui::Style(theme::FAINT, theme::BG_PANEL));
+  const int inY = y + H - 2;
+  scr_.fill(x + 2, inY, innerW, 1, tui::Style(theme::TEXT, theme::BG_SEL));
+  std::string shown = pubChat_.input;
+  const int maxText = std::max(1, innerW - 3);
+  if (static_cast<int>(shown.size()) > maxText) {
+    size_t cut = shown.size() - static_cast<size_t>(maxText);
+    while (cut < shown.size() && (static_cast<unsigned char>(shown[cut]) & 0xC0) == 0x80) ++cut;
+    shown = shown.substr(cut);
+  }
+  scr_.put(x + 2, inY, "> " + shown + "\u2588", tui::Style(theme::GOLD, theme::BG_SEL).B());
+
+  ui::footer(scr_, {{"Enter", "send"}, {"Esc", "leave"}, {"Ctrl-C", "quit"}});
 }
 
 // ---------------------------------------------------------------------------

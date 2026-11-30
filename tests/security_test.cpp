@@ -301,6 +301,113 @@ int main(int argc, char** argv) {
     check(A.recvEnc(r) && r == "BYE", "A encrypted QUIT -> BYE");
   }
 
+  // -------------------------------------------------------------------------
+  // Suite 4: Stateless E2E Public Chat (Sender Keys, zero server storage)
+  // -------------------------------------------------------------------------
+  std::printf("== Suite 4: Stateless E2E Public Chat (zero server storage) ==\n");
+  {
+    TestConn P1, P2;
+    check(P1.connect(port) && P1.handshake(), "P1 X25519 handshake");
+    check(P2.connect(port) && P2.handshake(), "P2 X25519 handshake");
+
+    std::string r;
+    P1.sendEnc("HELLO alice");
+    check(P1.recvEnc(r) && startsWith(r, "HELLO_OK "), "P1 HELLO_OK");
+    const long id1 = std::atol(r.substr(9).c_str());
+
+    P2.sendEnc("HELLO bob");
+    check(P2.recvEnc(r) && startsWith(r, "HELLO_OK "), "P2 HELLO_OK");
+    const long id2 = std::atol(r.substr(9).c_str());
+
+    sec::KeyExchange kex1, kex2;
+    std::array<uint8_t, sec::kKeyLen> sk1{}, sk2{};
+    check(kex1.generate() && kex2.generate() &&
+              sec::randomBytes(sk1.data(), sk1.size()) &&
+              sec::randomBytes(sk2.data(), sk2.size()),
+          "P1 & P2 generate E2E keypairs and random Sender Keys");
+
+    P1.sendEnc("PUB_JOIN " + kex1.publicKeyHex());
+    check(P1.recvEnc(r) && r == "PUB_JOINED 1", "P1 PUB_JOINED 1");
+
+    P2.sendEnc("PUB_JOIN " + kex2.publicKeyHex());
+    check(P2.recvEnc(r) && r == "PUB_JOINED 2", "P2 PUB_JOINED 2");
+
+    // Both receive PUB_PEER for each other
+    std::string peer1For2, peer2For1;
+    check(P2.recvEnc(peer1For2) && startsWith(peer1For2, "PUB_PEER " + std::to_string(id1) + " alice "),
+          "P2 receives P1 PUB_PEER");
+    check(P1.recvEnc(peer2For1) && startsWith(peer2For1, "PUB_PEER " + std::to_string(id2) + " bob "),
+          "P1 receives P2 PUB_PEER");
+
+    // P1 encrypts sk1 with pairwise X25519 key and sends PUB_KEY to P2
+    std::array<uint8_t, sec::kKeyLen> pair12{}, pair21{};
+    check(kex1.derivePeerKey(kex2.publicKeyHex(), pair12) &&
+              kex2.derivePeerKey(kex1.publicKeyHex(), pair21) && pair12 == pair21,
+          "P1 & P2 derive matching pairwise X25519 key");
+
+    std::string encSk1;
+    check(sec::encryptWithKey(pair12, "pub-key", sec::toHex(sk1.data(), sk1.size()), encSk1),
+          "P1 encrypts Sender Key for P2");
+    P1.sendEnc("PUB_KEY " + std::to_string(id2) + " " + encSk1);
+
+    std::string keyMsg;
+    check(P2.recvEnc(keyMsg) && startsWith(keyMsg, "PUB_KEY " + std::to_string(id1) + " "),
+          "P2 receives relayed PUB_KEY");
+    std::string decSk1Hex;
+    std::vector<uint8_t> decSk1Raw;
+    check(sec::decryptWithKey(pair21, "pub-key",
+                              keyMsg.substr(std::string("PUB_KEY " + std::to_string(id1) + " ").size()),
+                              decSk1Hex) &&
+              sec::fromHex(decSk1Hex, decSk1Raw) && decSk1Raw.size() == sec::kKeyLen,
+          "P2 decrypts P1 Sender Key");
+    std::array<uint8_t, sec::kKeyLen> p2CopyOfSk1{};
+    std::memcpy(p2CopyOfSk1.data(), decSk1Raw.data(), sec::kKeyLen);
+
+    // P1 sends encrypted public message; server relays without storing or decrypting
+    std::string pubCipher;
+    check(sec::encryptWithKey(sk1, "pub-msg", "hello encrypted public lobby!", pubCipher),
+          "P1 encrypts public message");
+    check(pubCipher.find("hello") == std::string::npos, "public message ciphertext hides plaintext");
+    P1.sendEnc("PUB_MSG " + pubCipher);
+
+    std::string pubRelayed;
+    const std::string expPfx = "PUB_MSG " + std::to_string(id1) + " alice ";
+    check(P2.recvEnc(pubRelayed) && startsWith(pubRelayed, expPfx), "P2 receives relayed PUB_MSG");
+    std::string pubPlain;
+    check(sec::decryptWithKey(p2CopyOfSk1, "pub-msg", pubRelayed.substr(expPfx.size()), pubPlain) &&
+              pubPlain == "hello encrypted public lobby!",
+          "P2 decrypts public message accurately");
+
+    // Verify zero server storage: a 3rd late joiner receives NO historical messages
+    TestConn P3;
+    sec::KeyExchange kex3;
+    check(P3.connect(port) && P3.handshake() && kex3.generate(), "P3 late joiner connects");
+    P3.sendEnc("HELLO charlie");
+    check(P3.recvEnc(r) && startsWith(r, "HELLO_OK "), "P3 HELLO_OK");
+    P3.sendEnc("PUB_JOIN " + kex3.publicKeyHex());
+    check(P3.recvEnc(r) && r == "PUB_JOINED 3", "P3 PUB_JOINED 3");
+    // Expect only PUB_PEER for P1 and P2, then NO historical PUB_MSG
+    std::string p3a, p3b, p3Extra;
+    check(P3.recvEnc(p3a) && startsWith(p3a, "PUB_PEER ") &&
+              P3.recvEnc(p3b) && startsWith(p3b, "PUB_PEER "),
+          "P3 receives active peer list only");
+    check(!P3.recvEnc(p3Extra, 250), "zero server storage verified (no history sent to P3)");
+
+    // Drain P3 join notice on P1 before leaving
+    std::string p1Peer3;
+    check(P1.recvEnc(p1Peer3) && startsWith(p1Peer3, "PUB_PEER "), "P1 receives P3 PUB_PEER");
+
+    // P1 leaves -> P2 notified
+    P1.sendEnc("PUB_LEAVE");
+    check(P1.recvEnc(r) && r == "PUB_LEFT_OK", "P1 PUB_LEAVE -> PUB_LEFT_OK");
+    // Drain P3 join notice on P2, then verify P1 leave notice
+    std::string n1, n2;
+    check(P2.recvEnc(n1) && P2.recvEnc(n2) &&
+              (startsWith(n1, "PUB_LEFT " + std::to_string(id1)) ||
+               startsWith(n2, "PUB_LEFT " + std::to_string(id1))),
+          "P2 notified when P1 leaves public chat");
+  }
+
   if (srvPid > 0) {
     ::kill(srvPid, SIGTERM);
     ::waitpid(srvPid, nullptr, 0);

@@ -17,9 +17,10 @@ constexpr size_t kKeyLen = VICHAOS_KEY_SIZE;  // 32 bytes (AES-256)
 bool init();
 void cleanup();
 
-// Hex encoding / decoding helpers.
+// Hex encoding / decoding and CSPRNG helpers.
 std::string toHex(const uint8_t* data, size_t len);
 bool fromHex(const std::string& hex, std::vector<uint8_t>& out);
+bool randomBytes(uint8_t* out, size_t len);
 
 // Ephemeral X25519 keypair for End-to-End Diffie-Hellman key delivery.
 class KeyExchange {

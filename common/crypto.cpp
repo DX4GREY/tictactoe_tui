@@ -124,6 +124,11 @@ bool fromHex(const std::string& hex, std::vector<uint8_t>& out) {
   return true;
 }
 
+bool randomBytes(uint8_t* out, size_t len) {
+  if (!out || len == 0) return false;
+  return RAND_bytes(out, static_cast<int>(len)) == 1;
+}
+
 // ---------------------------------------------------------------------------
 // KeyExchange (X25519)
 // ---------------------------------------------------------------------------

@@ -36,6 +36,10 @@ class Session : public std::enable_shared_from_this<Session> {
   bool alive() const { return alive_; }
   void setInQueue(bool v) { inQueue_ = v; }
   bool inQueue() const { return inQueue_; }
+  void setInPubChat(bool v) { inPubChat_ = v; }
+  bool inPubChat() const { return inPubChat_; }
+  const std::string& pubChatKey() const { return pubChatKey_; }
+  void setPubChatKey(const std::string& k) { pubChatKey_ = k; }
 
   void setRoom(std::shared_ptr<class Room> r) { room_ = r; }
   std::shared_ptr<class Room> room() { return room_.lock(); }
@@ -55,6 +59,8 @@ class Session : public std::enable_shared_from_this<Session> {
   std::string nick_ = "Player";
   std::atomic<bool> alive_{true};
   std::atomic<bool> inQueue_{false};
+  std::atomic<bool> inPubChat_{false};
+  std::string pubChatKey_;
   std::mutex writeMtx_;
   std::mutex roomMtx_;
   std::weak_ptr<class Room> room_;
@@ -110,9 +116,17 @@ class Server {
   void dequeue(Session* s);
   void removeSession(Session* s);
 
+  // stateless E2E public chat relay (zero message storage)
+  void joinPublicChat(const std::shared_ptr<Session>& s, const std::string& pubKeyHex);
+  void leavePublicChat(Session* s);
+  void relayPublicKey(Session* from, long targetId, const std::string& encKeyHex);
+  void relayPublicMsg(Session* from, const std::string& cipherHex);
+
  private:
   void startMatch(const std::shared_ptr<Session>& a, const std::shared_ptr<Session>& b);
   void reapRoomsLocked();
+  void removePublicChatLocked(Session* s, std::vector<std::shared_ptr<Session>>& notifyPeers,
+                              long& leftId, std::string& leftNick);
 
   int port_;
   std::string bindAddr_;
@@ -122,5 +136,6 @@ class Server {
   std::mutex mtx_;
   std::deque<std::weak_ptr<Session>> queue_;
   std::vector<std::weak_ptr<Session>> peers_;
+  std::vector<std::weak_ptr<Session>> pubChat_;
   std::vector<std::shared_ptr<class Room>> rooms_;  // owns active matches
 };

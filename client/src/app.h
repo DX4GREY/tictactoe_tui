@@ -3,6 +3,7 @@
 
 #include <array>
 #include <deque>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,7 +25,7 @@ struct Config {
 bool loadConfig(Config& cfg);
 bool saveConfig(const Config& cfg);
 
-enum class ScreenId { MainMenu, Setup, SingleGame, Online, Help, Settings };
+enum class ScreenId { MainMenu, Setup, SingleGame, Online, PublicChat, Help, Settings };
 
 struct SingleState {
   Board board{3};
@@ -92,6 +93,35 @@ struct OnlineState {
   bool chatE2EReady = false;
 };
 
+struct PublicChatState {
+  net::Client net;
+  enum Phase { Idle, Connecting, Active, Failed } phase = Idle;
+
+  struct Peer {
+    std::string nick;
+    std::string pubHex;
+    std::array<uint8_t, sec::kKeyLen> senderKey{};
+    bool hasKey = false;
+  };
+  struct Msg {
+    std::string sender;
+    std::string text;
+    bool self = false;
+    bool system = false;
+  };
+
+  sec::KeyExchange kex;
+  std::array<uint8_t, sec::kKeyLen> mySenderKey{};
+  std::map<long, Peer> peers;
+  std::deque<Msg> messages;
+  std::string input;
+  std::string err;
+  int onlineCount = 1;
+  bool joined = false;
+  long long lastPing = 0;
+  long long connectStart = 0;
+};
+
 class App {
  public:
   int run();
@@ -107,6 +137,7 @@ class App {
   void drawSetup();
   void drawSingle();
   void drawOnline();
+  void drawPublicChat();
   void drawHelp();
   void drawSettings();
   void drawTooSmall();
@@ -115,6 +146,7 @@ class App {
   void keySetup(int key);
   void keySingle(int key);
   void keyOnline(int key);
+  void keyPublicChat(int key);
   void keyHelp(int key);
   void keySettings(int key);
 
@@ -137,6 +169,12 @@ class App {
   bool myTurnOnline() const;
   void applyWinStats(int result);
 
+  void pubChatBeginConnect();
+  void pubChatTick();
+  void pubChatHandleLine(const std::string& line);
+  void pubChatSend(const std::string& text);
+  void pubChatLeave();
+
   tui::Screen scr_;
   Config cfg_;
   ScreenId screen_ = ScreenId::MainMenu;
@@ -154,4 +192,5 @@ class App {
 
   SingleState single_;
   OnlineState online_;
+  PublicChatState pubChat_;
 };

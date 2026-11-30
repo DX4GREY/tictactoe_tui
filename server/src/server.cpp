@@ -297,6 +297,43 @@ void Session::handleCommand(const std::string& line) {
     r->handleE2EChat(this, t[1]);
     return;
   }
+  if (cmd == "PUB_JOIN") {
+    if (t.size() < 2 || t[1].size() != sec::kPubKeyLen * 2) {
+      send("ERR invalid PUB_JOIN");
+      return;
+    }
+    server_->joinPublicChat(shared_from_this(), t[1]);
+    return;
+  }
+  if (cmd == "PUB_LEAVE") {
+    server_->leavePublicChat(this);
+    send("PUB_LEFT_OK");
+    return;
+  }
+  if (cmd == "PUB_KEY") {
+    if (!inPubChat_) {
+      send("ERR not in public chat");
+      return;
+    }
+    if (t.size() < 3 || t[2].empty() || t[2].size() > 512) {
+      send("ERR invalid PUB_KEY");
+      return;
+    }
+    server_->relayPublicKey(this, std::atol(t[1].c_str()), t[2]);
+    return;
+  }
+  if (cmd == "PUB_MSG") {
+    if (!inPubChat_) {
+      send("ERR not in public chat");
+      return;
+    }
+    if (t.size() < 2 || t[1].empty() || t[1].size() > 1024) {
+      send("ERR invalid PUB_MSG");
+      return;
+    }
+    server_->relayPublicMsg(this, t[1]);
+    return;
+  }
   if (cmd == "LEAVE" || cmd == "QUIT") {
     if (auto r = room()) {
       r->handleLeave(this, cmd == "QUIT" ? "quit" : "leave");
@@ -572,23 +609,124 @@ void Server::dequeue(Session* s) {
   }
 }
 
-void Server::removeSession(Session* s) {
-  std::lock_guard<std::mutex> lk(mtx_);
-  reapRoomsLocked();
-  s->setInQueue(false);
-  for (auto it = queue_.begin(); it != queue_.end(); ++it) {
-    auto p = it->lock();
-    if (!p || p.get() == s) {
-      queue_.erase(it);
-      break;
+void Server::removePublicChatLocked(Session* s, std::vector<std::shared_ptr<Session>>& notifyPeers,
+                                    long& leftId, std::string& leftNick) {
+  if (!s->inPubChat()) return;
+  s->setInPubChat(false);
+  leftId = s->id();
+  leftNick = s->nick();
+  std::vector<std::weak_ptr<Session>> kept;
+  kept.reserve(pubChat_.size());
+  for (const auto& w : pubChat_) {
+    auto p = w.lock();
+    if (!p || !p->alive() || !p->inPubChat() || p.get() == s) continue;
+    kept.push_back(p);
+    notifyPeers.push_back(p);
+  }
+  pubChat_.swap(kept);
+}
+
+void Server::joinPublicChat(const std::shared_ptr<Session>& s, const std::string& pubKeyHex) {
+  std::vector<std::shared_ptr<Session>> existing;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<std::weak_ptr<Session>> kept;
+    for (const auto& w : pubChat_) {
+      auto p = w.lock();
+      if (!p || !p->alive() || !p->inPubChat()) continue;
+      if (p.get() == s.get()) continue;
+      kept.push_back(p);
+      existing.push_back(p);
+    }
+    s->setPubChatKey(pubKeyHex);
+    s->setInPubChat(true);
+    kept.push_back(s);
+    pubChat_.swap(kept);
+  }
+  s->send("PUB_JOINED " + std::to_string(existing.size() + 1));
+  const std::string joinLine =
+      "PUB_PEER " + std::to_string(s->id()) + " " + s->nick() + " " + pubKeyHex;
+  for (const auto& peer : existing) {
+    s->send("PUB_PEER " + std::to_string(peer->id()) + " " + peer->nick() + " " +
+            peer->pubChatKey());
+    peer->send(joinLine);
+  }
+}
+
+void Server::leavePublicChat(Session* s) {
+  std::vector<std::shared_ptr<Session>> notify;
+  long leftId = 0;
+  std::string leftNick;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    removePublicChatLocked(s, notify, leftId, leftNick);
+  }
+  if (leftId > 0) {
+    const std::string line = "PUB_LEFT " + std::to_string(leftId) + " " + leftNick;
+    for (const auto& p : notify) p->send(line);
+  }
+}
+
+void Server::relayPublicKey(Session* from, long targetId, const std::string& encKeyHex) {
+  std::shared_ptr<Session> target;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (const auto& w : pubChat_) {
+      auto p = w.lock();
+      if (p && p->alive() && p->inPubChat() && p->id() == targetId) {
+        target = p;
+        break;
+      }
     }
   }
-  peers_.erase(std::remove_if(peers_.begin(), peers_.end(),
-                              [s](const std::weak_ptr<Session>& w) {
-                                auto p = w.lock();
-                                return !p || p.get() == s;
-                              }),
-               peers_.end());
+  if (target) {
+    target->send("PUB_KEY " + std::to_string(from->id()) + " " + encKeyHex);
+  }
+}
+
+void Server::relayPublicMsg(Session* from, const std::string& cipherHex) {
+  // Pure stateless relay: never store, buffer, or log public chat messages.
+  std::vector<std::shared_ptr<Session>> recipients;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (const auto& w : pubChat_) {
+      auto p = w.lock();
+      if (!p || !p->alive() || !p->inPubChat() || p.get() == from) continue;
+      recipients.push_back(p);
+    }
+  }
+  const std::string line =
+      "PUB_MSG " + std::to_string(from->id()) + " " + from->nick() + " " + cipherHex;
+  for (const auto& p : recipients) p->send(line);
+}
+
+void Server::removeSession(Session* s) {
+  std::vector<std::shared_ptr<Session>> notifyPub;
+  long leftId = 0;
+  std::string leftNick;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    reapRoomsLocked();
+    s->setInQueue(false);
+    removePublicChatLocked(s, notifyPub, leftId, leftNick);
+    for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+      auto p = it->lock();
+      if (!p || p.get() == s) {
+        queue_.erase(it);
+        break;
+      }
+    }
+    peers_.erase(std::remove_if(peers_.begin(), peers_.end(),
+                                [s](const std::weak_ptr<Session>& w) {
+                                  auto p = w.lock();
+                                  return !p || p.get() == s;
+                                }),
+                 peers_.end());
+  }
+  if (leftId > 0) {
+    const std::string line = "PUB_LEFT " + std::to_string(leftId) + " " + leftNick;
+    for (const auto& p : notifyPub) p->send(line);
+  }
 }
 
 void Server::startMatch(const std::shared_ptr<Session>& a, const std::shared_ptr<Session>& b) {
