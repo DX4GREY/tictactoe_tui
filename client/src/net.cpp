@@ -1,6 +1,7 @@
 #include "net.h"
 
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 
 #include <arpa/inet.h>
@@ -156,6 +157,33 @@ std::vector<std::string> Client::readLines() {
     if (!line.empty()) out.push_back(line);
   }
   return out;
+}
+
+bool isPublicHostAlias(const std::string& host) {
+  return host.empty() || host == "public";
+}
+
+std::string defaultPublicHost() {
+  static constexpr uint8_t kCipher[] = {
+      0x8e, 0x56, 0x7e, 0x1d, 0x6a, 0x7d, 0x6e, 0xcd,
+      0x0d, 0x0d, 0x45, 0xb5, 0x26, 0x9f, 0xd1};
+  uint32_t state = 0x5A3C9E17u;
+  std::string host;
+  host.reserve(sizeof(kCipher));
+  for (size_t i = 0; i < sizeof(kCipher); ++i) {
+    state = state * 1664525u + 1013904223u;
+    const uint8_t k = static_cast<uint8_t>(((state >> 16) ^ (i * 0x4Du)) & 0xFFu);
+    host.push_back(static_cast<char>(kCipher[i] ^ k));
+  }
+  return host;
+}
+
+std::string resolveHost(const std::string& host) {
+  return isPublicHostAlias(host) ? defaultPublicHost() : host;
+}
+
+std::string displayHost(const std::string& host) {
+  return isPublicHostAlias(host) ? "Public Server" : host;
 }
 
 }  // namespace net

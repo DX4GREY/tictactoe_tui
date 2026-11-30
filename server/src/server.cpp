@@ -49,6 +49,23 @@ std::string sanitizeNick(const std::string& in) {
   return out;
 }
 
+std::string sanitizeChat(const std::string& in) {
+  std::string out;
+  out.reserve(std::min<size_t>(in.size(), 120));
+  for (char ch : in) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c < 0x20 || c == 0x7f) continue;  // strip control chars / newlines
+    out += ch;
+    if (out.size() >= 120) break;
+  }
+  // trim leading and trailing spaces
+  size_t s = 0;
+  while (s < out.size() && out[s] == ' ') ++s;
+  size_t e = out.size();
+  while (e > s && out[e - 1] == ' ') --e;
+  return out.substr(s, e - s);
+}
+
 void writeAll(int fd, const std::string& data) {
   size_t off = 0;
   while (off < data.size()) {
@@ -183,6 +200,23 @@ void Session::handleLine(const std::string& line) {
       return;
     }
     r->handleMove(this, std::atoi(t[1].c_str()), std::atoi(t[2].c_str()));
+    return;
+  }
+  if (cmd == "CHAT") {
+    auto r = room();
+    if (!r || r->ended()) {
+      send("ERR no active match");
+      return;
+    }
+    size_t pos = line.find("CHAT");
+    pos = (pos == std::string::npos) ? line.size() : pos + 4;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    const std::string msg = sanitizeChat(pos < line.size() ? line.substr(pos) : "");
+    if (msg.empty()) {
+      send("ERR empty chat message");
+      return;
+    }
+    r->handleChat(this, msg);
     return;
   }
   if (cmd == "LEAVE" || cmd == "QUIT") {
@@ -332,6 +366,18 @@ void Room::finishMatch(const char* /*reason*/, int forced, Session* skip) {
   b_->clearRoom();
   if (verbose_) {
     std::printf("[room] match ended: A %s (%d - %d)\n", rA.c_str(), scoreA_, scoreB_);
+    std::fflush(stdout);
+  }
+}
+
+void Room::handleChat(Session* who, const std::string& msg) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (ended_) return;
+  const std::string line = "CHAT " + who->nick() + " " + msg;
+  a_->send(line);
+  b_->send(line);
+  if (verbose_) {
+    std::printf("[room] chat <%s>: %s\n", who->nick().c_str(), msg.c_str());
     std::fflush(stdout);
   }
 }

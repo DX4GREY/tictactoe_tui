@@ -1,6 +1,7 @@
 // app.h — TUI application state machine.
 #pragma once
 
+#include <deque>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,7 +12,7 @@
 
 struct Config {
   std::string nick;
-  std::string host = "127.0.0.1";
+  std::string host = "public";
   int port = 7070;
   int lastMode = bot::HARD;
   int lastSize = 3;
@@ -73,6 +74,15 @@ struct OnlineState {
   long long searchStart = 0;
   long long lastPing = 0;
   long long roundOverAt = 0;
+
+  struct ChatMsg {
+    std::string sender;
+    std::string text;
+    bool self = false;
+  };
+  std::deque<ChatMsg> chat;
+  bool chatActive = false;
+  std::string chatInput;
 };
 
 class App {
@@ -115,6 +125,8 @@ class App {
   void handleServerLine(const std::string& line);
   void onlineLeave(bool forfeit);
   void onlineSendMove(int r, int c);
+  void onlineSendChat(const std::string& text);
+  void drawOnlineChat(int x, int y, int w, int h);
   bool myTurnOnline() const;
   void applyWinStats(int result);
 

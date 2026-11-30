@@ -32,4 +32,10 @@ class Client {
 
 std::vector<std::string> splitWs(const std::string& s);
 
+// Default public server host (stored encrypted in binary, decoded at runtime).
+bool isPublicHostAlias(const std::string& host);
+std::string defaultPublicHost();
+std::string resolveHost(const std::string& host);
+std::string displayHost(const std::string& host);
+
 }  // namespace net

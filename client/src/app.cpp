@@ -600,10 +600,13 @@ void App::onlineBeginConnect() {
   online_.status.clear();
   online_.err.clear();
   online_.matchResult = 0;
+  online_.chat.clear();
+  online_.chatActive = false;
+  online_.chatInput.clear();
   online_.status = "Connecting to server...";
   online_.searchStart = nowMs();
   std::string err;
-  if (!online_.net.connectTo(cfg_.host, cfg_.port, err)) {
+  if (!online_.net.connectTo(net::resolveHost(cfg_.host), cfg_.port, err)) {
     online_.phase = OnlineState::Failed;
     online_.err = err;
     return;
@@ -727,6 +730,21 @@ void App::handleServerLine(const std::string& line) {
     online_.status = "Opponent left the match.";
     return;
   }
+  if (cmd == "CHAT" && t.size() >= 3) {
+    const std::string& sender = t[1];
+    size_t pos = line.find("CHAT");
+    pos = (pos == std::string::npos) ? line.size() : pos + 4;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    pos = line.find(sender, pos);
+    if (pos != std::string::npos) pos += sender.size();
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    const std::string msg = (pos < line.size()) ? line.substr(pos) : std::string();
+    if (!msg.empty()) {
+      online_.chat.push_back({sender, msg, sender != online_.oppNick});
+      while (online_.chat.size() > 50) online_.chat.pop_front();
+    }
+    return;
+  }
   if (cmd == "ERR") {
     std::string msg;
     for (size_t i = 1; i < t.size(); ++i) {
@@ -762,6 +780,16 @@ void App::onlineSendMove(int r, int c) {
   online_.net.sendLine("MOVE " + std::to_string(r) + " " + std::to_string(c));
 }
 
+void App::onlineSendChat(const std::string& text) {
+  if (online_.phase != OnlineState::Playing || !online_.net.connected()) return;
+  size_t s = 0;
+  while (s < text.size() && text[s] == ' ') ++s;
+  size_t e = text.size();
+  while (e > s && text[e - 1] == ' ') --e;
+  if (e <= s) return;
+  online_.net.sendLine("CHAT " + text.substr(s, e - s));
+}
+
 void App::applyWinStats(int result) {
   if (result > 0) cfg_.win++;
   else if (result < 0) cfg_.lose++;
@@ -794,6 +822,49 @@ void App::keyOnline(int key) {
     return;
   }
   // Playing
+  if (online_.chatActive) {
+    if (key == tui::KEY_ESC) {
+      online_.chatActive = false;
+      online_.chatInput.clear();
+      return;
+    }
+    if (key == tui::KEY_ENTER) {
+      if (!online_.chatInput.empty()) onlineSendChat(online_.chatInput);
+      online_.chatInput.clear();
+      online_.chatActive = false;
+      return;
+    }
+    if (key == tui::KEY_BACKSPACE) {
+      if (!online_.chatInput.empty()) {
+        size_t cut = online_.chatInput.size() - 1;
+        while (cut > 0 && (static_cast<unsigned char>(online_.chatInput[cut]) & 0xC0) == 0x80) --cut;
+        online_.chatInput.erase(cut);
+      }
+      return;
+    }
+    if (key >= 32 && key < 127 && online_.chatInput.size() < 100) {
+      online_.chatInput += static_cast<char>(key);
+      return;
+    }
+    if (key >= 0x80 && key <= 0x10FFFF && online_.chatInput.size() < 100) {
+      const int cp = key;
+      if (cp < 0x800) {
+        online_.chatInput += static_cast<char>(0xC0 | (cp >> 6));
+        online_.chatInput += static_cast<char>(0x80 | (cp & 0x3F));
+      } else {
+        online_.chatInput += static_cast<char>(0xE0 | (cp >> 12));
+        online_.chatInput += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        online_.chatInput += static_cast<char>(0x80 | (cp & 0x3F));
+      }
+      return;
+    }
+    return;
+  }
+
+  if (key == 't' || key == 'T' || key == '/') {
+    online_.chatActive = true;
+    return;
+  }
   if (key == tui::KEY_ESC) {
     onlineLeave(true);
     screen_ = ScreenId::MainMenu;
@@ -821,7 +892,79 @@ void App::keyOnline(int key) {
   }
 }
 
+void App::drawOnlineChat(int x, int y, int w, int h) {
+  if (w < 18 || h < 6) return;
+  ui::panel(scr_, x, y, w, h, " CHAT ");
+
+  const int innerW = w - 4;
+  const int msgRows = h - 4;
+
+  struct Line {
+    std::string prefix;
+    std::string body;
+    bool self = false;
+  };
+  std::vector<Line> lines;
+  for (const auto& m : online_.chat) {
+    const std::string tag = m.sender + ": ";
+    const int tagW = tui::textWidth(tag);
+    std::string rem = m.text;
+    bool first = true;
+    while (!rem.empty() || first) {
+      const int avail = first ? std::max(4, innerW - tagW) : innerW;
+      size_t take = rem.size();
+      if (static_cast<int>(take) > avail) {
+        take = static_cast<size_t>(avail);
+        // avoid splitting UTF-8 continuation bytes
+        while (take > 0 && (static_cast<unsigned char>(rem[take]) & 0xC0) == 0x80) --take;
+        if (take == 0) take = std::min<size_t>(rem.size(), static_cast<size_t>(avail));
+      }
+      lines.push_back({first ? tag : "", rem.substr(0, take), m.self});
+      rem.erase(0, take);
+      first = false;
+    }
+  }
+
+  if (lines.empty()) {
+    scr_.textCentered(x + 2, y + 1 + msgRows / 2, innerW, "Press T to chat",
+                      tui::Style(theme::FAINT, theme::BG_PANEL).I());
+  } else {
+    const int total = static_cast<int>(lines.size());
+    const int start = std::max(0, total - msgRows);
+    for (int i = start; i < total; ++i) {
+      const int ry = y + 1 + (i - start);
+      const auto& ln = lines[static_cast<size_t>(i)];
+      int cx = x + 2;
+      if (!ln.prefix.empty()) {
+        const int pcol = ln.self ? theme::ACCENT : theme::ACCENT2;
+        scr_.put(cx, ry, ln.prefix, tui::Style(pcol, theme::BG_PANEL).B());
+        cx += tui::textWidth(ln.prefix);
+      }
+      scr_.put(cx, ry, ln.body, tui::Style(theme::TEXT_SOFT, theme::BG_PANEL));
+    }
+  }
+
+  // Divider and input box
+  const int divY = y + h - 3;
+  scr_.hline(x + 1, divY, w - 2, tui::Style(theme::FAINT, theme::BG_PANEL));
+  const int inY = y + h - 2;
+  if (online_.chatActive) {
+    scr_.fill(x + 2, inY, innerW, 1, tui::Style(theme::TEXT, theme::BG_SEL));
+    std::string shown = online_.chatInput;
+    const int maxText = std::max(1, innerW - 3);
+    if (static_cast<int>(shown.size()) > maxText) {
+      size_t cut = shown.size() - static_cast<size_t>(maxText);
+      while (cut < shown.size() && (static_cast<unsigned char>(shown[cut]) & 0xC0) == 0x80) ++cut;
+      shown = shown.substr(cut);
+    }
+    scr_.put(x + 2, inY, "> " + shown + "\u2588", tui::Style(theme::GOLD, theme::BG_SEL).B());
+  } else {
+    scr_.put(x + 2, inY, "[T] type a message...", tui::Style(theme::MUTED, theme::BG_PANEL));
+  }
+}
+
 void App::drawOnline() {
+  const std::string hostLabel = net::displayHost(cfg_.host);
   const std::string right = online_.phase == OnlineState::Playing && online_.roundIdx > 0
                                 ? "Round " + std::to_string(online_.roundIdx) + "/" +
                                       std::to_string(online_.totalRounds) + "  \u00b7  " +
@@ -842,7 +985,7 @@ void App::drawOnline() {
                         tui::Style(theme::BAD, theme::BG_PANEL).B());
       scr_.textCentered(x + 1, y + 5, W - 2, online_.err, tui::Style(theme::TEXT_SOFT, theme::BG_PANEL));
       scr_.textCentered(x + 1, y + 6, W - 2,
-                        cfg_.host + ":" + std::to_string(cfg_.port),
+                        hostLabel + ":" + std::to_string(cfg_.port),
                         tui::Style(theme::MUTED, theme::BG_PANEL));
       ui::footer(scr_, {{"Esc", "back"}});
       return;
@@ -854,7 +997,7 @@ void App::drawOnline() {
     scr_.textCentered(x + 1, y + 3, W - 2, spin(frames_) + "  " + head + dots,
                       tui::Style(theme::ACCENT, theme::BG_PANEL).B());
     scr_.textCentered(x + 1, y + 5, W - 2,
-                      cfg_.host + ":" + std::to_string(cfg_.port) + "  \u00b7  " + cfg_.nick,
+                      hostLabel + ":" + std::to_string(cfg_.port) + "  \u00b7  " + cfg_.nick,
                       tui::Style(theme::TEXT_SOFT, theme::BG_PANEL));
     scr_.textCentered(x + 1, y + 6, W - 2, "elapsed: " + secsSince(online_.searchStart),
                       tui::Style(theme::MUTED, theme::BG_PANEL));
@@ -866,9 +1009,16 @@ void App::drawOnline() {
 
   // Playing / MatchOver
   const int n = online_.board.size();
-  int ox = 0, oy = 0;
-  layoutBoard(n, 5, 3, ox, oy);
   const int bw = ui::boardWidth(n);
+  const bool sideChat = (scr_.cols() >= bw + 34);
+  const int chatW = sideChat ? std::min(34, std::max(26, scr_.cols() - bw - 14)) : 0;
+  const int leftW = sideChat ? (scr_.cols() - chatW - 3) : scr_.cols();
+
+  int ox = 0, oy = 0;
+  layoutBoard(n, 5, sideChat ? 3 : 4, ox, oy);
+  if (sideChat) {
+    ox = std::max(4, (leftW - bw) / 2);
+  }
 
   const int sy = oy - 3;
   const int youMark = online_.myMark;
@@ -883,11 +1033,13 @@ void App::drawOnline() {
   auto pillStyle = [&](bool active, int mark) {
     return tui::Style(active ? theme::TEXT : theme::MUTED, active ? ui::markBg(mark) : theme::BG).B();
   };
-  scr_.put(ox, sy, L, pillStyle(lActive, youMark));
-  scr_.put(ox + bw - tui::textWidth(R), sy, R, pillStyle(rActive, oppMark));
+  const int stripW = std::max(bw, tui::textWidth(L) + tui::textWidth(R) + 11);
+  const int stripX = std::max(1, ox + (bw - stripW) / 2);
+  scr_.put(stripX, sy, L, pillStyle(lActive, youMark));
+  scr_.put(stripX + stripW - tui::textWidth(R), sy, R, pillStyle(rActive, oppMark));
 
   const std::string mid = std::to_string(online_.youScore) + " : " + std::to_string(online_.oppScore);
-  scr_.textCentered(ox, sy, bw, mid, tui::Style(theme::GOLD, theme::BG).B());
+  scr_.textCentered(stripX, sy, stripW, mid, tui::Style(theme::GOLD, theme::BG).B());
 
   ui::BoardView v;
   v.curR = online_.curR;
@@ -895,7 +1047,7 @@ void App::drawOnline() {
   v.lastR = online_.lastR;
   v.lastC = online_.lastC;
   v.line = online_.line;
-  v.cursor = myTurnOnline();
+  v.cursor = myTurnOnline() && !online_.chatActive;
   ui::board(scr_, online_.board, ox, oy, v);
 
   const int statY = oy + ui::boardHeight(n) + 1;
@@ -922,10 +1074,27 @@ void App::drawOnline() {
     status = "Waiting for opponent " + spin(frames_);
     sfg = theme::ACCENT2;
   }
-  scr_.textCentered(0, statY, scr_.cols(), status, tui::Style(sfg, theme::BG).B());
+  scr_.textCentered(0, statY, leftW, status, tui::Style(sfg, theme::BG).B());
   if (!online_.status.empty())
-    scr_.textCentered(0, statY + 1, scr_.cols(), online_.status,
+    scr_.textCentered(0, statY + 1, leftW, online_.status,
                       tui::Style(theme::MUTED, theme::BG));
+
+  // In-game chat panel
+  if (sideChat) {
+    const int chatX = scr_.cols() - chatW - 2;
+    const int chatY = 2;
+    const int chatH = std::max(8, scr_.rows() - 4);
+    drawOnlineChat(chatX, chatY, chatW, chatH);
+  } else if (online_.chatActive) {
+    const int barY = scr_.rows() - 2;
+    scr_.fill(0, barY, scr_.cols(), 1, tui::Style(theme::TEXT, theme::BG_SEL));
+    scr_.put(2, barY, "Chat> " + online_.chatInput + "\u2588",
+             tui::Style(theme::GOLD, theme::BG_SEL).B());
+  } else if (!online_.chat.empty()) {
+    const int barY = scr_.rows() - 2;
+    const auto& last = online_.chat.back();
+    scr_.put(2, barY, last.sender + ": " + last.text, tui::Style(theme::TEXT_SOFT, theme::BG));
+  }
 
   // Match result panel
   if (online_.phase == OnlineState::MatchOver) {
@@ -952,7 +1121,12 @@ void App::drawOnline() {
     return;
   }
 
-  ui::footer(scr_, {{"\u2190\u2191\u2193\u2192", "move"}, {"Enter", "place"}, {"Esc", "leave"}});
+  if (online_.chatActive) {
+    ui::footer(scr_, {{"Enter", "send"}, {"Esc", "cancel"}});
+  } else {
+    ui::footer(scr_, {{"\u2190\u2191\u2193\u2192", "move"}, {"Enter", "place"},
+                      {"T", "chat"}, {"Esc", "leave"}});
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -982,6 +1156,7 @@ const char* kHelp[] = {
     "  Enter / Space   place mark",
     "  U               undo (single player)",
     "  R               restart round (single player)",
+    "  T / /           in-game chat (online)",
     "  Esc             back / cancel",
     "  Ctrl-C          quit game",
     "",
@@ -1039,7 +1214,7 @@ void App::drawSettings() {
   };
   std::vector<Row> rows = {
       {"Nickname", cfg_.nick},
-      {"Server", cfg_.host},
+      {"Server", net::displayHost(cfg_.host)},
       {"Port", std::to_string(cfg_.port)},
       {"Stats", "W " + std::to_string(cfg_.win) + " / D " + std::to_string(cfg_.draw) +
                     " / L " + std::to_string(cfg_.lose)},
@@ -1077,7 +1252,7 @@ void App::keySettings(int key) {
       if (editField_ == 0) {
         if (!editBuf_.empty()) cfg_.nick = editBuf_;
       } else if (editField_ == 1) {
-        if (!editBuf_.empty()) cfg_.host = editBuf_;
+        cfg_.host = editBuf_.empty() ? "public" : editBuf_;
       } else if (editField_ == 2) {
         cfg_.port = clampInt(std::atoi(editBuf_.c_str()), 1, 65535);
       }
@@ -1136,6 +1311,9 @@ void App::keySettings(int key) {
       return;
     }
     editField_ = settingSel_;
-    editBuf_ = (settingSel_ == 0) ? cfg_.nick : (settingSel_ == 1 ? cfg_.host : std::to_string(cfg_.port));
+    editBuf_ = (settingSel_ == 0)
+                   ? cfg_.nick
+                   : (settingSel_ == 1 ? (net::isPublicHostAlias(cfg_.host) ? "" : cfg_.host)
+                                       : std::to_string(cfg_.port));
   }
 }

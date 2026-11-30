@@ -22,7 +22,9 @@ A lightweight, zero-dependency Tic-Tac-Toe game for the terminal written in C++1
   - Move undo (`U`), quick round restart (`R`), and persistent win/draw/loss statistics.
 - **Online Multiplayer Mode**:
   - Built-in authoritative TCP server (`tictactoe-server`) with FIFO matchmaking queue.
+  - Connects to the built-in Public Server by default (address stored obfuscated in binary; can be overridden to any custom server in Settings).
   - 3-round match format across escalating board sizes (`3x3`, `4x4`, `5x5`) with alternating first-move turns.
+  - Real-time in-game chat panel (`T` or `/`) during online matches.
   - Server-side move validation, automatic round transitions, keep-alive pings, and disconnect/forfeit handling.
 - **Persistent Configuration**: Saves nickname, server host/port, last board settings, and lifetime statistics to `~/.config/tictactoe_tui/config.txt`.
 
@@ -153,7 +155,8 @@ Form a contiguous straight line of your mark (`X` or `O`) horizontally, vertical
 | | `Enter` / `Space` | Place mark on selected cell |
 | | `U` | Undo last turn (Single Player only) |
 | | `R` | Restart round (Single Player only) |
-| | `Esc` | Return to Main Menu (forfeits if in an Online match) |
+| | `T` / `/` | Open in-game chat input (Online mode) |
+| | `Esc` | Return to Main Menu (or cancel chat input) |
 | **How to Play** | `Up` / `Down` / `PgUp` / `PgDn` | Scroll help text |
 | | `Esc` / `Enter` | Return to Main Menu |
 | **Settings** | `Up` / `Down` | Select field |
@@ -173,7 +176,7 @@ Example:
 
 ```ini
 nick=Player
-host=127.0.0.1
+host=public
 port=7070
 mode=2
 size=3
@@ -185,7 +188,7 @@ draw=2
 | Key | Description |
 | :--- | :--- |
 | `nick` | Player display name (sanitized to ASCII, max 16 chars on server) |
-| `host` | Online server hostname or IP address |
+| `host` | Server hostname or IP (`public` or empty uses the built-in public server) |
 | `port` | Online server TCP port (`1`-`65535`) |
 | `mode` | Last selected bot difficulty (`0`=Easy, `1`=Medium, `2`=Hard, `3`=Impossible) |
 | `size` | Last selected single-player board size (`3`-`8`) |
@@ -204,6 +207,7 @@ Communication between client and server uses a newline-delimited (`\n`) ASCII te
 | `FIND` | Enter the matchmaking queue. |
 | `CANCEL` | Leave the matchmaking queue. Server responds with `QUEUE_CANCELLED`. |
 | `MOVE <r> <c>` | Submit a move at 0-indexed row `r` and column `c`. |
+| `CHAT <message>` | Send an in-game chat message (max 120 printable chars) to the active room. |
 | `LEAVE` | Leave queue or active match cleanly. Server responds with `BYE`. |
 | `QUIT` | Forfeit active match (if any) and close session. Server responds with `BYE`. |
 
@@ -217,6 +221,7 @@ Communication between client and server uses a newline-delimited (`\n`) ASCII te
 | `MATCH_FOUND <opp_nick> <total_rounds>` | Match created with opponent. |
 | `ROUND_BEGIN <round> <total> <size> <win_len> <your_mark> <starter> <turn>` | Round initialized (`mark`: `1`=X, `2`=O). |
 | `MOVE <r> <c> <mark>` | Authoritative move broadcast to both players. |
+| `CHAT <sender> <message>` | In-game chat message broadcast to both players in the room. |
 | `ROUND_END <WIN\|LOSE\|DRAW> <your_score> <opp_score> [count r1 c1 ...]` | Round result, updated scores, and optional winning line coordinates. |
 | `MATCH_END <WIN\|LOSE\|DRAW> <your_score> <opp_score>` | Final match outcome and scores. |
 | `OPP_LEFT` | Notification that the opponent disconnected or quit. |

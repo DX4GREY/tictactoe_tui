@@ -122,15 +122,25 @@ expect A "ROUND_BEGIN 1 3 3" "A round 1 3x3"
 expect B "ROUND_BEGIN 1 3 3" "B round 1 3x3"
 
 # ============================================================================
-#  Test 4 — move validation
+#  Test 4 — move validation & in-game chat
 # ============================================================================
-echo "== Test 4: validation =="
+echo "== Test 4: validation & chat =="
 # B tries to move first (not their turn; round 1 starter = A)
 send B "MOVE 0 0"
 expect B "ERR not your turn" "B out-of-turn move rejected"
 # A moves out of bounds
 send A "MOVE 9 9"
 expect A "ERR invalid move" "A move 9 9 rejected"
+# Empty chat is rejected
+send A "CHAT   "
+expect A "ERR empty chat message" "A empty CHAT rejected"
+# Valid chat is broadcast to both players with spaces preserved
+send A "CHAT good luck have fun!"
+expect A "CHAT carol good luck have fun!" "A receives own CHAT"
+expect B "CHAT carol good luck have fun!" "B receives A CHAT"
+send B "CHAT thanks, you too"
+expect A "CHAT dave thanks, you too" "A receives B CHAT"
+expect B "CHAT dave thanks, you too" "B receives own CHAT"
 
 # ============================================================================
 #  Test 5 — carol wins 3-in-a-row in round 1

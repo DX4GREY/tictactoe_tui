@@ -66,6 +66,7 @@ class Room : public std::enable_shared_from_this<Room> {
   void start();
   bool ended() const { return ended_.load(); }
   void handleMove(Session* who, int r, int c);
+  void handleChat(Session* who, const std::string& msg);
   void handleLeave(Session* who, const char* reason);
 
  private:
