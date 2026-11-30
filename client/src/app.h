@@ -1,11 +1,13 @@
 // app.h — TUI application state machine.
 #pragma once
 
+#include <array>
 #include <deque>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "crypto.h"
 #include "game.h"
 #include "net.h"
 #include "tui.h"
@@ -83,6 +85,11 @@ struct OnlineState {
   std::deque<ChatMsg> chat;
   bool chatActive = false;
   std::string chatInput;
+
+  // Player-to-player E2E chat key exchange (X25519 + ViChaos v3 AES-256-GCM)
+  sec::KeyExchange chatKex;
+  std::array<uint8_t, sec::kKeyLen> chatKey{};
+  bool chatE2EReady = false;
 };
 
 class App {

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 
+#include "crypto.h"
 #include "server.h"
 
 namespace {
@@ -56,6 +57,13 @@ int main(int argc, char** argv) {
   std::signal(SIGTERM, onInt);
   std::signal(SIGPIPE, SIG_IGN);
 
+  if (!sec::init()) {
+    std::fprintf(stderr, "Failed to initialize ViChaos crypto.\n");
+    return 1;
+  }
+
   Server server(port, bindAddr, verbose);
-  return server.run();
+  const int rc = server.run();
+  sec::cleanup();
+  return rc;
 }

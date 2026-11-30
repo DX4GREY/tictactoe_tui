@@ -64,15 +64,13 @@ void ensureDirs(const std::string& path) {
   }
 }
 
-}  // namespace
-
-bool loadConfig(Config& cfg) {
-  const std::string path = configDir() + "/config.txt";
-  FILE* f = std::fopen(path.c_str(), "r");
-  if (!f) return false;
-  char buf[512];
-  while (std::fgets(buf, sizeof buf, f)) {
-    std::string line(buf);
+void parseConfigText(const std::string& text, Config& cfg) {
+  size_t pos = 0;
+  while (pos < text.size()) {
+    size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) nl = text.size();
+    std::string line = text.substr(pos, nl - pos);
+    pos = nl + 1;
     while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
     const size_t eq = line.find('=');
     if (eq == std::string::npos) continue;
@@ -87,26 +85,71 @@ bool loadConfig(Config& cfg) {
     else if (k == "lose") cfg.lose = std::max(0, std::atoi(v.c_str()));
     else if (k == "draw") cfg.draw = std::max(0, std::atoi(v.c_str()));
   }
-  std::fclose(f);
+}
+
+}  // namespace
+
+bool loadConfig(Config& cfg) {
+  const std::string encPath = configDir() + "/config.dat";
+  FILE* f = std::fopen(encPath.c_str(), "rb");
+  if (f) {
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (sz > 0 && sz < 1024 * 1024) {
+      std::vector<uint8_t> blob(static_cast<size_t>(sz));
+      const size_t n = std::fread(blob.data(), 1, blob.size(), f);
+      std::fclose(f);
+      if (n == blob.size()) {
+        std::string plain;
+        if (sec::decryptLocalData(blob, plain)) {
+          parseConfigText(plain, cfg);
+          return true;
+        }
+      }
+      // Tampered or corrupted encrypted config: reject to prevent manipulation
+      return false;
+    }
+    std::fclose(f);
+    return false;
+  }
+
+  // One-time migration from legacy plaintext config.txt if present
+  const std::string legacyPath = configDir() + "/config.txt";
+  FILE* lf = std::fopen(legacyPath.c_str(), "r");
+  if (!lf) return false;
+  std::string text;
+  char buf[512];
+  while (std::fgets(buf, sizeof buf, lf)) text.append(buf);
+  std::fclose(lf);
+  parseConfigText(text, cfg);
+  saveConfig(cfg);
+  std::remove(legacyPath.c_str());
   return true;
 }
 
 bool saveConfig(const Config& cfg) {
   const std::string dir = configDir();
   ensureDirs(dir);
-  const std::string path = dir + "/config.txt";
-  FILE* f = std::fopen(path.c_str(), "w");
+  std::string plain;
+  plain += "nick=" + cfg.nick + "\n";
+  plain += "host=" + cfg.host + "\n";
+  plain += "port=" + std::to_string(cfg.port) + "\n";
+  plain += "mode=" + std::to_string(cfg.lastMode) + "\n";
+  plain += "size=" + std::to_string(cfg.lastSize) + "\n";
+  plain += "win=" + std::to_string(cfg.win) + "\n";
+  plain += "lose=" + std::to_string(cfg.lose) + "\n";
+  plain += "draw=" + std::to_string(cfg.draw) + "\n";
+
+  std::vector<uint8_t> blob;
+  if (!sec::encryptLocalData(plain, blob)) return false;
+
+  const std::string path = dir + "/config.dat";
+  FILE* f = std::fopen(path.c_str(), "wb");
   if (!f) return false;
-  std::fprintf(f, "nick=%s\n", cfg.nick.c_str());
-  std::fprintf(f, "host=%s\n", cfg.host.c_str());
-  std::fprintf(f, "port=%d\n", cfg.port);
-  std::fprintf(f, "mode=%d\n", cfg.lastMode);
-  std::fprintf(f, "size=%d\n", cfg.lastSize);
-  std::fprintf(f, "win=%d\n", cfg.win);
-  std::fprintf(f, "lose=%d\n", cfg.lose);
-  std::fprintf(f, "draw=%d\n", cfg.draw);
+  const size_t written = std::fwrite(blob.data(), 1, blob.size(), f);
   std::fclose(f);
-  return true;
+  return written == blob.size();
 }
 
 // ---------------------------------------------------------------------------
@@ -603,6 +646,9 @@ void App::onlineBeginConnect() {
   online_.chat.clear();
   online_.chatActive = false;
   online_.chatInput.clear();
+  online_.chatKex.reset();
+  vichaos_secure_zeroize(online_.chatKey.data(), online_.chatKey.size());
+  online_.chatE2EReady = false;
   online_.status = "Connecting to server...";
   online_.searchStart = nowMs();
   std::string err;
@@ -611,7 +657,12 @@ void App::onlineBeginConnect() {
     online_.err = err;
     return;
   }
-  online_.net.sendLine("HELLO " + cfg_.nick);
+  if (!online_.net.beginHandshake()) {
+    online_.phase = OnlineState::Failed;
+    online_.err = "Key exchange initialization failed.";
+    online_.net.close();
+    return;
+  }
   online_.lastPing = nowMs();
 }
 
@@ -630,9 +681,10 @@ void App::onlineTick() {
   if (online_.net.peerClosed() && online_.phase != OnlineState::Failed &&
       online_.phase != OnlineState::MatchOver && online_.phase != OnlineState::Idle) {
     online_.phase = OnlineState::Failed;
-    online_.err = "Disconnected from server.";
+    online_.err = online_.net.authFailed() ? "Encryption authentication failed."
+                                           : "Disconnected from server.";
   }
-  if (online_.net.connected() && nowMs() - online_.lastPing > 15000) {
+  if (online_.net.connected() && online_.net.encrypted() && nowMs() - online_.lastPing > 15000) {
     online_.net.sendLine("PING");
     online_.lastPing = nowMs();
   }
@@ -643,6 +695,10 @@ void App::handleServerLine(const std::string& line) {
   if (t.empty()) return;
   const std::string& cmd = t[0];
 
+  if (cmd == "__SECURE_READY__") {
+    online_.net.sendLine("HELLO " + cfg_.nick);
+    return;
+  }
   if (cmd == "HELLO_OK") {
     online_.net.sendLine("FIND");
     online_.phase = OnlineState::Searching;
@@ -668,6 +724,11 @@ void App::handleServerLine(const std::string& line) {
     online_.oppScore = 0;
     online_.roundResult.clear();
     online_.roundOver = false;
+    online_.chatE2EReady = false;
+    vichaos_secure_zeroize(online_.chatKey.data(), online_.chatKey.size());
+    if (online_.chatKex.generate()) {
+      online_.net.sendLine("E2E_PUB " + online_.chatKex.publicKeyHex());
+    }
     return;
   }
   if (cmd == "ROUND_BEGIN" && t.size() >= 8) {
@@ -730,6 +791,22 @@ void App::handleServerLine(const std::string& line) {
     online_.status = "Opponent left the match.";
     return;
   }
+  if (cmd == "E2E_PUB" && t.size() >= 2) {
+    if (online_.chatKex.valid() && online_.chatKex.derivePeerKey(t[1], online_.chatKey)) {
+      online_.chatE2EReady = true;
+      online_.chatKex.reset();
+    }
+    return;
+  }
+  if (cmd == "E2E_CHAT" && t.size() >= 3) {
+    if (!online_.chatE2EReady) return;
+    std::string msg;
+    if (sec::decryptWithKey(online_.chatKey, "chat", t[2], msg) && !msg.empty()) {
+      online_.chat.push_back({t[1], msg, false});
+      while (online_.chat.size() > 50) online_.chat.pop_front();
+    }
+    return;
+  }
   if (cmd == "CHAT" && t.size() >= 3) {
     const std::string& sender = t[1];
     size_t pos = line.find("CHAT");
@@ -787,7 +864,17 @@ void App::onlineSendChat(const std::string& text) {
   size_t e = text.size();
   while (e > s && text[e - 1] == ' ') --e;
   if (e <= s) return;
-  online_.net.sendLine("CHAT " + text.substr(s, e - s));
+  const std::string clean = text.substr(s, e - s);
+  if (online_.chatE2EReady) {
+    std::string hex;
+    if (sec::encryptWithKey(online_.chatKey, "chat", clean, hex)) {
+      online_.net.sendLine("E2E_CHAT " + hex);
+      online_.chat.push_back({cfg_.nick, clean, true});
+      while (online_.chat.size() > 50) online_.chat.pop_front();
+      return;
+    }
+  }
+  online_.net.sendLine("CHAT " + clean);
 }
 
 void App::applyWinStats(int result) {
@@ -894,7 +981,7 @@ void App::keyOnline(int key) {
 
 void App::drawOnlineChat(int x, int y, int w, int h) {
   if (w < 18 || h < 6) return;
-  ui::panel(scr_, x, y, w, h, " CHAT ");
+  ui::panel(scr_, x, y, w, h, online_.chatE2EReady ? " CHAT \u00b7 E2E " : " CHAT ");
 
   const int innerW = w - 4;
   const int msgRows = h - 4;

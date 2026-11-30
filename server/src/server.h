@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "crypto.h"
 #include "game.h"
 
 class Server;
@@ -44,7 +45,9 @@ class Session : public std::enable_shared_from_this<Session> {
 
  private:
   void run();
-  void handleLine(const std::string& line);
+  void handleRawLine(const std::string& line);
+  void handleCommand(const std::string& line);
+  void sendRawLocked(const std::string& line);
 
   int fd_;
   Server* server_;
@@ -56,6 +59,7 @@ class Session : public std::enable_shared_from_this<Session> {
   std::mutex roomMtx_;
   std::weak_ptr<class Room> room_;
   std::string inbuf_;
+  sec::Channel channel_;
 };
 
 // ---------------------------------------------------------------------------
@@ -67,6 +71,8 @@ class Room : public std::enable_shared_from_this<Room> {
   bool ended() const { return ended_.load(); }
   void handleMove(Session* who, int r, int c);
   void handleChat(Session* who, const std::string& msg);
+  void handleE2EPub(Session* who, const std::string& pubHex);
+  void handleE2EChat(Session* who, const std::string& hexCipher);
   void handleLeave(Session* who, const char* reason);
 
  private:

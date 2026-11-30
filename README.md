@@ -1,6 +1,6 @@
 # TicTacToe TUI
 
-A lightweight, zero-dependency Tic-Tac-Toe game for the terminal written in C++17. It includes a custom ANSI/termios TUI client with a 4-level AI opponent and an authoritative TCP matchmaking server supporting multi-round online play.
+A lightweight Tic-Tac-Toe game for the terminal written in C++17. It includes a custom ANSI/termios TUI client with a 4-level AI opponent, an authoritative multi-round TCP matchmaking server, and end-to-end authenticated encryption powered by **ViChaos v3** (AES-256-GCM AEAD + PBKDF2-HMAC-SHA256) with **X25519** ephemeral key exchange.
 
 ## Previews
 
@@ -14,7 +14,11 @@ A lightweight, zero-dependency Tic-Tac-Toe game for the terminal written in C++1
 
 ## Features
 
-- **Zero External Dependencies**: Built purely with standard C++17 and POSIX APIs (`termios`, sockets, `poll`, `pthread`). No `ncurses` or third-party libraries required.
+- **Minimal Dependencies**: Custom ANSI/termios TUI engine (no `ncurses`), with OpenSSL (`libcrypto`) powering the vendored [ViChaos v3](https://github.com/DX4GREY/vichaos) encryption library and X25519 key exchange.
+- **End-to-End Encrypted Communications & Anti-Tamper Local Storage**:
+  - **Transport Security (Client <-> Server)**: Ephemeral X25519 ECDH key delivery + HKDF-SHA256 directional keys + ViChaos v3 AES-256-GCM AEAD with monotonic 64-bit sequence AAD (prevents eavesdropping, tampering, replay, and plaintext downgrade).
+  - **End-to-End In-Game Chat (Player <-> Player)**: Independent match-ephemeral X25519 key exchange (`E2E_PUB` / `E2E_CHAT`) relayed through the server so even the server cannot read or alter chat messages.
+  - **Encrypted Local Config (`config.dat`)**: Local settings and W/D/L statistics are encrypted on disk with ViChaos v3 (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`), automatically rejecting tampered files.
 - **Custom Flicker-Free TUI Engine**: Alternate screen buffer, 256-color palette, per-row diff rendering, synchronized terminal output (`DEC 2026`), UTF-8 glyph width handling, and automatic terminal resize detection (`SIGWINCH`).
 - **Single Player Mode**:
   - Configurable board dimensions from `3x3` up to `8x8`.
@@ -31,8 +35,9 @@ A lightweight, zero-dependency Tic-Tac-Toe game for the terminal written in C++1
 ## Requirements
 
 - Linux / POSIX-compatible operating system
-- `g++` (or any C++17-capable compiler)
+- `gcc` / `g++` with C11 and C++17 support
 - `make`
+- OpenSSL development library (`libssl-dev` / `openssl` providing `-lcrypto`)
 - POSIX threads (`-pthread`)
 - Interactive terminal with 256-color support (minimum size: `46 columns x 16 rows`)
 
@@ -166,13 +171,15 @@ Form a contiguous straight line of your mark (`X` or `O`) horizontally, vertical
 
 ## Configuration
 
-Client settings are stored in plain `key=value` format at:
+Client settings and statistics are stored encrypted in ViChaos v3 binary format (`PBKDF2-HMAC-SHA256` + `AES-256-GCM` AEAD) at:
 
 ```text
-~/.config/tictactoe_tui/config.txt
+~/.config/tictactoe_tui/config.dat
 ```
 
-Example:
+If an older plaintext `config.txt` exists, it is migrated once to encrypted `config.dat` and removed. Any manual modification to `config.dat` fails GCM authentication and is rejected to prevent score/config manipulation.
+
+Decrypted payload fields:
 
 ```ini
 nick=Player
@@ -196,9 +203,15 @@ draw=2
 
 ## Network Protocol
 
-Communication between client and server uses a newline-delimited (`\n`) ASCII text protocol over TCP.
+Communication between client and server uses a newline-delimited (`\n`) protocol over TCP protected by X25519 key exchange and ViChaos v3 AES-256-GCM AEAD.
 
-### Client to Server
+### Transport Handshake
+
+1. Client generates an ephemeral X25519 keypair and sends `KEYX <client_pub_hex_64>`.
+2. Server generates an ephemeral X25519 keypair, derives directional 256-bit keys (`c2s`, `s2c`) via HKDF-SHA256, and replies `KEYX_OK <server_pub_hex_64>`.
+3. All subsequent lines in both directions MUST be encrypted frames: `ENC <hex(seq_be64 || iv_12 || ciphertext || tag_16)>`. Plaintext commands before `KEYX` or unencrypted/replayed/tampered frames after `KEYX_OK` are rejected.
+
+### Client to Server (Inside Encrypted Channel)
 
 | Command | Description |
 | :--- | :--- |
@@ -207,11 +220,13 @@ Communication between client and server uses a newline-delimited (`\n`) ASCII te
 | `FIND` | Enter the matchmaking queue. |
 | `CANCEL` | Leave the matchmaking queue. Server responds with `QUEUE_CANCELLED`. |
 | `MOVE <r> <c>` | Submit a move at 0-indexed row `r` and column `c`. |
-| `CHAT <message>` | Send an in-game chat message (max 120 printable chars) to the active room. |
+| `E2E_PUB <pub_hex_64>` | Publish match-ephemeral X25519 public key to opponent for P2P E2E chat. |
+| `E2E_CHAT <cipher_hex>` | Relay ViChaos AES-256-GCM encrypted chat payload to opponent. |
+| `CHAT <message>` | Send a room chat message (max 120 printable chars). |
 | `LEAVE` | Leave queue or active match cleanly. Server responds with `BYE`. |
 | `QUIT` | Forfeit active match (if any) and close session. Server responds with `BYE`. |
 
-### Server to Client
+### Server to Client (Inside Encrypted Channel)
 
 | Message | Description |
 | :--- | :--- |
@@ -221,7 +236,9 @@ Communication between client and server uses a newline-delimited (`\n`) ASCII te
 | `MATCH_FOUND <opp_nick> <total_rounds>` | Match created with opponent. |
 | `ROUND_BEGIN <round> <total> <size> <win_len> <your_mark> <starter> <turn>` | Round initialized (`mark`: `1`=X, `2`=O). |
 | `MOVE <r> <c> <mark>` | Authoritative move broadcast to both players. |
-| `CHAT <sender> <message>` | In-game chat message broadcast to both players in the room. |
+| `E2E_PUB <opp_pub_hex_64>` | Relayed opponent X25519 public key for P2P E2E chat. |
+| `E2E_CHAT <sender> <cipher_hex>` | Relayed end-to-end encrypted chat payload from opponent. |
+| `CHAT <sender> <message>` | Room chat message broadcast to both players. |
 | `ROUND_END <WIN\|LOSE\|DRAW> <your_score> <opp_score> [count r1 c1 ...]` | Round result, updated scores, and optional winning line coordinates. |
 | `MATCH_END <WIN\|LOSE\|DRAW> <your_score> <opp_score>` | Final match outcome and scores. |
 | `OPP_LEFT` | Notification that the opponent disconnected or quit. |
@@ -247,36 +264,35 @@ tictactoe_tui/
 │       ├── tui.h / tui.cpp   # ANSI/termios framebuffer TUI engine
 │       ├── ui.h / ui.cpp     # High-level UI widgets (board, panels, bars)
 │       └── theme.h           # 256-color palette definitions
+├── common/
+│   ├── crypto.h / crypto.cpp # X25519 ECDH, HKDF-SHA256, ViChaos channel & local storage
+│   └── vichaos/              # Vendored ViChaos v3 AES-256-GCM library (MIT)
 ├── server/
 │   └── src/
 │       ├── main.cpp          # Server entry point and CLI argument parser
-│       ├── server.h / .cpp   # TCP server, session threads, matchmaking, rooms
+│       ├── server.h / .cpp   # TCP server, X25519/ViChaos sessions, matchmaking, rooms
 │       └── game.h / game.cpp # Authoritative server-side board validation
 └── tests/
-    └── protocol_test.sh      # End-to-end bash protocol test suite
+    ├── security_test.cpp     # Crypto, anti-tamper/replay, and encrypted protocol tests
+    └── protocol_test.sh      # Test runner wrapper
 ```
 
 ## Testing
 
-An end-to-end protocol test suite is provided in `tests/protocol_test.sh`. It uses Bash's built-in `/dev/tcp` sockets (no `nc` or Python required) to verify:
-
-1. Basic session handshake (`HELLO`, `PING`, `QUIT`)
-2. Two-player matchmaking (`FIND`, `MATCH_FOUND`)
-3. Round 1 initialization (`ROUND_BEGIN`)
-4. Authoritative move validation (out-of-turn and out-of-bounds rejection)
-5. Complete round gameplay, move broadcasting, and scoring (`ROUND_END`)
-6. Automatic transition to Round 2 (`4x4` board)
-7. Clean match exit (`QUIT`, `BYE`)
-
-Run the test suite after building:
+Run the full security and end-to-end encrypted protocol test suite:
 
 ```bash
-make
-bash tests/protocol_test.sh
+make test
 ```
 
-Optionally pass a custom port as the first argument:
+Or via the test runner script (with an optional custom port):
 
 ```bash
-bash tests/protocol_test.sh 9200
+bash tests/protocol_test.sh 19200
 ```
+
+The test suite verifies:
+
+1. ViChaos v3 local storage encryption (`ViChaos\x03` header, round-trip decryption, ciphertext and header tamper rejection)
+2. X25519 key delivery, HKDF-SHA256 key agreement, strict sequence anti-replay, and GCM tamper detection
+3. Live server enforcement (plaintext downgrade rejection, encrypted handshake, matchmaking, player-to-player E2E chat, move validation, full round 1 scoring, automatic round 2 transition, and clean exit)

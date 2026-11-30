@@ -33,7 +33,10 @@ std::vector<std::string> splitWs(const std::string& s) {
 bool Client::connectTo(const std::string& host, int port, std::string& err, int timeoutMs) {
   close();
   peerClosed_ = false;
+  authFailed_ = false;
   inbuf_.clear();
+  kex_.reset();
+  channel_.reset();
 
   struct addrinfo hints;
   std::memset(&hints, 0, sizeof hints);
@@ -97,9 +100,17 @@ void Client::close() {
   }
   peerClosed_ = true;
   inbuf_.clear();
+  kex_.reset();
+  channel_.reset();
 }
 
-bool Client::sendLine(const std::string& line) {
+bool Client::beginHandshake() {
+  if (fd_ < 0) return false;
+  if (!kex_.generate()) return false;
+  return sendRawLine("KEYX " + kex_.publicKeyHex());
+}
+
+bool Client::sendRawLine(const std::string& line) {
   if (fd_ < 0) return false;
   std::string data = line;
   data += '\n';
@@ -122,6 +133,16 @@ bool Client::sendLine(const std::string& line) {
     off += static_cast<size_t>(n);
   }
   return true;
+}
+
+bool Client::sendLine(const std::string& line) {
+  if (fd_ < 0) return false;
+  if (channel_.ready()) {
+    std::string hex;
+    if (!channel_.encryptFrame(line, hex)) return false;
+    return sendRawLine("ENC " + hex);
+  }
+  return sendRawLine(line);
 }
 
 std::vector<std::string> Client::readLines() {
@@ -154,7 +175,44 @@ std::vector<std::string> Client::readLines() {
     std::string line = inbuf_.substr(0, pos);
     inbuf_.erase(0, pos + 1);
     while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-    if (!line.empty()) out.push_back(line);
+    if (line.empty()) continue;
+
+    if (!channel_.ready()) {
+      const auto t = splitWs(line);
+      if (t.size() == 2 && t[0] == "KEYX_OK") {
+        std::array<uint8_t, sec::kKeyLen> txKey{};
+        std::array<uint8_t, sec::kKeyLen> rxKey{};
+        if (kex_.deriveSessionKeys(t[1], /*isClient=*/true, txKey, rxKey)) {
+          channel_.setKeys(txKey, rxKey);
+          vichaos_secure_zeroize(txKey.data(), txKey.size());
+          vichaos_secure_zeroize(rxKey.data(), rxKey.size());
+          kex_.reset();
+          out.push_back("__SECURE_READY__");
+        } else {
+          authFailed_ = true;
+          close();
+          break;
+        }
+      } else {
+        out.push_back(line);
+      }
+    } else {
+      if (line.size() >= 5 && line.compare(0, 4, "ENC ") == 0) {
+        std::string plain;
+        if (channel_.decryptFrame(line.substr(4), plain)) {
+          out.push_back(std::move(plain));
+        } else {
+          authFailed_ = true;
+          close();
+          break;
+        }
+      } else {
+        // Reject unencrypted frames once channel is encrypted
+        authFailed_ = true;
+        close();
+        break;
+      }
+    }
   }
   return out;
 }

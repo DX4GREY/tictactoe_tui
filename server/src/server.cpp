@@ -101,10 +101,21 @@ Session::~Session() {
   }
 }
 
+void Session::sendRawLocked(const std::string& line) {
+  if (fd_ < 0) return;
+  writeAll(fd_, line + "\n");
+}
+
 void Session::send(const std::string& line) {
   std::lock_guard<std::mutex> lk(writeMtx_);
   if (fd_ < 0) return;
-  writeAll(fd_, line + "\n");
+  if (channel_.ready()) {
+    std::string hex;
+    if (!channel_.encryptFrame(line, hex)) return;
+    sendRawLocked("ENC " + hex);
+  } else {
+    sendRawLocked(line);
+  }
   if (server_ && server_->verbose()) server_->log("-> #" + std::to_string(id_) + " " + line);
 }
 
@@ -146,7 +157,7 @@ void Session::run() {
       std::string line = inbuf_.substr(0, pos);
       inbuf_.erase(0, pos + 1);
       while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-      if (!line.empty()) handleLine(line);
+      if (!line.empty()) handleRawLine(line);
       if (!alive_) break;
     }
   }
@@ -160,7 +171,48 @@ void Session::run() {
   closeSession();
 }
 
-void Session::handleLine(const std::string& line) {
+void Session::handleRawLine(const std::string& line) {
+  if (!channel_.ready()) {
+    const std::vector<std::string> t = splitWs(line);
+    if (t.size() == 2 && t[0] == "KEYX") {
+      sec::KeyExchange kex;
+      std::array<uint8_t, sec::kKeyLen> txKey{};
+      std::array<uint8_t, sec::kKeyLen> rxKey{};
+      if (!kex.generate() || !kex.deriveSessionKeys(t[1], /*isClient=*/false, txKey, rxKey)) {
+        send("ERR key exchange failed");
+        return;
+      }
+      {
+        std::lock_guard<std::mutex> lk(writeMtx_);
+        sendRawLocked("KEYX_OK " + kex.publicKeyHex());
+        channel_.setKeys(txKey, rxKey);
+      }
+      vichaos_secure_zeroize(txKey.data(), txKey.size());
+      vichaos_secure_zeroize(rxKey.data(), rxKey.size());
+      if (server_ && server_->verbose())
+        server_->log("#" + std::to_string(id_) + " X25519 + ViChaos v3 channel established");
+      return;
+    }
+    send("ERR encryption required (send KEYX)");
+    return;
+  }
+
+  // Encrypted channel is active: reject any unencrypted frame
+  if (line.size() < 5 || line.compare(0, 4, "ENC ") != 0) {
+    send("ERR encrypted frame required");
+    return;
+  }
+  std::string plain;
+  if (!channel_.decryptFrame(line.substr(4), plain)) {
+    if (server_ && server_->verbose())
+      server_->log("#" + std::to_string(id_) + " auth/replay failure, closing session");
+    closeSession();
+    return;
+  }
+  handleCommand(plain);
+}
+
+void Session::handleCommand(const std::string& line) {
   const std::vector<std::string> t = splitWs(line);
   if (t.empty()) return;
   const std::string& cmd = t[0];
@@ -217,6 +269,32 @@ void Session::handleLine(const std::string& line) {
       return;
     }
     r->handleChat(this, msg);
+    return;
+  }
+  if (cmd == "E2E_PUB") {
+    auto r = room();
+    if (!r || r->ended()) {
+      send("ERR no active match");
+      return;
+    }
+    if (t.size() < 2 || t[1].size() != sec::kPubKeyLen * 2) {
+      send("ERR invalid E2E_PUB");
+      return;
+    }
+    r->handleE2EPub(this, t[1]);
+    return;
+  }
+  if (cmd == "E2E_CHAT") {
+    auto r = room();
+    if (!r || r->ended()) {
+      send("ERR no active match");
+      return;
+    }
+    if (t.size() < 2 || t[1].empty() || t[1].size() > 1024) {
+      send("ERR invalid E2E_CHAT");
+      return;
+    }
+    r->handleE2EChat(this, t[1]);
     return;
   }
   if (cmd == "LEAVE" || cmd == "QUIT") {
@@ -380,6 +458,20 @@ void Room::handleChat(Session* who, const std::string& msg) {
     std::printf("[room] chat <%s>: %s\n", who->nick().c_str(), msg.c_str());
     std::fflush(stdout);
   }
+}
+
+void Room::handleE2EPub(Session* who, const std::string& pubHex) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (ended_) return;
+  Session* other = (who == a_.get()) ? b_.get() : a_.get();
+  other->send("E2E_PUB " + pubHex);
+}
+
+void Room::handleE2EChat(Session* who, const std::string& hexCipher) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (ended_) return;
+  Session* other = (who == a_.get()) ? b_.get() : a_.get();
+  other->send("E2E_CHAT " + who->nick() + " " + hexCipher);
 }
 
 void Room::handleLeave(Session* who, const char* reason) {
