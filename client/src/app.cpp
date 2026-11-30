@@ -57,11 +57,11 @@ std::string configDir() {
 
 void ensureDirs(const std::string& path) {
   std::string cur;
-  if (!path.empty() && path[0] == '/') cur = "/";
   for (size_t i = 0; i < path.size(); ++i) {
     cur += path[i];
     if (path[i] == '/' && cur.size() > 1) ::mkdir(cur.c_str(), 0700);
   }
+  if (!cur.empty() && cur != "/") ::mkdir(cur.c_str(), 0700);
 }
 
 void parseConfigText(const std::string& text, Config& cfg) {
@@ -145,11 +145,21 @@ bool saveConfig(const Config& cfg) {
   if (!sec::encryptLocalData(plain, blob)) return false;
 
   const std::string path = dir + "/config.dat";
-  FILE* f = std::fopen(path.c_str(), "wb");
+  const std::string tmpPath = path + ".tmp";
+  FILE* f = std::fopen(tmpPath.c_str(), "wb");
   if (!f) return false;
   const size_t written = std::fwrite(blob.data(), 1, blob.size(), f);
-  std::fclose(f);
-  return written == blob.size();
+  const int closed = std::fclose(f);
+  if (written != blob.size() || closed != 0) {
+    std::remove(tmpPath.c_str());
+    return false;
+  }
+  ::chmod(tmpPath.c_str(), 0600);
+  if (std::rename(tmpPath.c_str(), path.c_str()) != 0) {
+    std::remove(tmpPath.c_str());
+    return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
