@@ -6,6 +6,7 @@
 #    make            # build all -> bin/tictactoe, bin/tictactoe-server
 #    make client     # build client only
 #    make server     # build server only
+#    make android-client # build Android APK -> bin/android.apk & android.apk
 #    make test       # build and run crypto + protocol tests
 #    make run-server # run server (port 7070)
 #    make run-client # run client
@@ -55,7 +56,7 @@ TEST_BIN    := $(BIN_DIR)/security-test
 ALL_OBJ := $(SHARED_OBJ) $(CLIENT_OBJ) $(SERVER_OBJ)
 DEPS    := $(ALL_OBJ:.o=.d)
 
-.PHONY: all client server test clean distclean run-client run-server check help
+.PHONY: all client server android-client test clean distclean run-client run-server check help
 
 all: client server
 
@@ -95,6 +96,9 @@ $(BIN_DIR):
 
 test: all $(TEST_BIN)
 	@./$(TEST_BIN)
+
+android-client:
+	@bash android/build_apk.sh
 
 run-client: client
 	@./$(CLIENT_BIN)

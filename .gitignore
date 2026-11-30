@@ -1,6 +1,9 @@
 # Build artifacts
 build/
 bin/
+android.apk
+*.apk
+*.idsig
 
 # Compiled object & dependency files
 *.o

@@ -62,6 +62,8 @@ This produces:
 | `make` / `make all` | Build both `bin/tictactoe` and `bin/tictactoe-server` |
 | `make client` | Build only the TUI client |
 | `make server` | Build only the TCP server |
+| `make android-client` | Cross-compile and package `bin/android.apk` (and `./android.apk`) for Android `arm64-v8a` |
+| `make test` | Build and run the ViChaos v3 + X25519 security and protocol test suite |
 | `make run-client` | Build and launch the client |
 | `make run-server` | Build and launch the server on default port `7070` |
 | `make check` | Build both binaries and verify output |
